@@ -13,12 +13,6 @@ import { Ink } from './ink.js';
 import { UI } from './ui.js';
 export const Reader = (() => {
   const PW = Ink.PW, PH = Ink.PH, ASPECT = PW / PH, M = 10; // M = cover board margin around the pages
-  const PALETTE = {
-    ink: ['#1d1d1f', '#2457c5', '#c62f2f', '#2f7d4a', '#8a5a2b', '#f7f3ea'],
-    pencil: ['#3a3a3c', '#7a7a80', '#2457c5', '#c62f2f', '#2f7d4a', '#d9822b'],
-    hl: ['#ffd84a', '#8ee07a', '#ff9ec4', '#7cc8ff', '#ffb062'],
-    water: ['#2f6fb0', '#d0533f', '#3f8f5a', '#e0a030', '#7a4fa0', '#5a5a5a'],
-  };
   const ERASER_SIZES = [8, 18, 36];
   const EDGE = 0.15;
   const ICONS = {
@@ -31,7 +25,15 @@ export const Reader = (() => {
     marker: 'M7 21v-4.5l8.5-11 4 3.5-8.5 11z M7 16.5l4 4 M14 7l4 3.5',
     hl: 'M14 4l6 6-8 8H7v-5z M4 21h9',
     water: 'M12 3c3 4 6.5 7.3 6.5 11.2a6.5 6.5 0 01-13 0C5.5 10.3 9 7 12 3z M9 14.5a3 3 0 003 3',
+    charcoal: 'M5 19l9-13 5 3.5-9 13z M5 19l5 3.5 M3 4h7 M3 7.5h4',
+    paint: 'M14 4.5c2.5-1.5 6 1.5 5 4.5l-5.5 5.5-4-4z M9.5 10.5c-3 .2-5 2.6-5 5.5v3.5H8c3 0 5.4-2 5.5-5',
+    spray: 'M7 10h8v11H7z M9 10V7h4v3 M17 4v0 M20 3v0 M17 7v0 M20 7v0 M20 11v0',
+    texture: 'M4 4h16v16H4z M4 12l8-8 M4 20L20 4 M12 20l8-8',
+    nature: 'M5 19c0-9 5-14 15-14 0 10-5 15-14 14z M5 19l8-8',
+    light: 'M12 3v4 M12 17v4 M3 12h4 M17 12h4 M6 6l2 2 M16 16l2 2 M18 6l-2 2 M8 16l-2 2 M12 10v4 M10 12h4',
+    lines: 'M4 6h16 M4 12h3 M10.5 12h3 M17 12h3 M4 18v0 M8 18v0 M12 18v0 M16 18v0 M20 18v0',
     eraser: 'M9 20h11 M5 15l8-8 6 6-5 5H9z M9 11l6 6',
+    eraserL: 'M12 5c5 0 8.5 2.2 8.5 5.2S17 15.5 12 15.5 3.5 13.3 3.5 10.2 7 5 12 5z M7 15c-2 1-2 3.5 0 4s3 1.5 2 3',
     eraserP: 'M9 20h11 M5 15l8-8 6 6-5 5H9z M9 11l6 6 M3 21l1.5-1.5 M3 18l1 .2',
   };
 
@@ -43,7 +45,9 @@ export const Reader = (() => {
   );
   if (!Ink.PENS[prefs.pen]) prefs.pen = 'pen';
   const savePrefs = () => { try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); } catch (_) {} };
-  const palette = (id) => PALETTE[Ink.PENS[id].palette];
+  const palette = (id) => Ink.PALETTES[Ink.PENS[id].palette];
+  const ERASERS = { stroke: ['Stroke', 'Eraser: tap a stroke to remove all of it', 'eraser'], partial: ['Area', 'Eraser: rubs out only the area you touch', 'eraserP'], lasso: ['Lasso', 'Eraser: circle an area to clear everything inside it', 'eraserL'] };
+  if (!ERASERS[prefs.eraser]) prefs.eraser = 'stroke';
   const penColor = (id) => prefs.color[id] || palette(id)[0];
   const penSize = (id) => (prefs.size[id] == null ? 1 : prefs.size[id]);
 
@@ -53,7 +57,8 @@ export const Reader = (() => {
   const L = { W: 0, H: 0, ox: 0, oy: 0, sw: 0, sh: 0, sx: 0, sy: 0, spread: false };
   const zoom = { s: 1, tx: 0, ty: 0 };
   const tool = { kind: prefs.pen };          // a pen id from Ink.PENS, or 'eraser'
-  let liveState = null, eraseDirty = false, eraserAt = null;
+  let liveState = null, eraseBox = null, eraserAt = null;
+  let penAt = -1e9;                          // when the Pencil last touched the page, for palm rejection
   let fingerDraw = !(navigator.maxTouchPoints > 0);
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const tdpr = Math.min(dpr, 1.5);          // resolution of cached page images used while turning
@@ -67,7 +72,7 @@ export const Reader = (() => {
   let mode = null;                   // null | draw | flipPending | flip | flipAnim | pinch | pan | ignore
   let drawPtr = null, drawIsPen = false, drawRect = null, stroke = null;
   let pinch = null, pan = null, flip = null;
-  let flipRAF = 0, liveRAF = 0, zoomRAF = 0;
+  let flipRAF = 0, liveRAF = 0, zoomRAF = 0, zoomFinish = null;
 
   const $ = (id) => document.getElementById(id);
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -89,6 +94,10 @@ export const Reader = (() => {
     stage.addEventListener('pointerup', onUp);
     stage.addEventListener('pointercancel', onUp);
     stage.addEventListener('wheel', onWheel, { passive: false });
+    // Safari holds back quick Pencil strokes to see whether they are Scribble handwriting or a tap
+    // gesture, unless the page claims the touch itself.
+    for (const t of ['touchstart', 'touchmove']) stage.addEventListener(t, (e) => { if (e.cancelable) e.preventDefault(); }, { passive: false });
+    document.addEventListener('visibilitychange', () => { if (document.hidden) flushSaves(); });
 
     $('backBtn').addEventListener('click', () => App.closeBook());
     indicator.addEventListener('click', openOverview);
@@ -102,9 +111,9 @@ export const Reader = (() => {
       const b = e.target.closest('[data-tool]');
       if (!b) return;
       if (b.dataset.tool === 'case') return openPenCase(b);
-      if (b.dataset.tool === 'eraser' && tool.kind === 'eraser') {   // tap the eraser again to switch mode
-        prefs.eraser = prefs.eraser === 'stroke' ? 'partial' : 'stroke';
-        UI.toast(prefs.eraser === 'stroke' ? 'Eraser: whole strokes' : 'Eraser: partial (rubs out just what it touches)');
+      if (b.dataset.tool === 'eraser' && tool.kind === 'eraser') {   // tap the eraser again for the next mode
+        const ids = Object.keys(ERASERS);
+        return setEraser(ids[(ids.indexOf(prefs.eraser) + 1) % ids.length]);
       }
       selectTool(b.dataset.tool);
     });
@@ -116,6 +125,8 @@ export const Reader = (() => {
       savePrefs(); updateTools();
     });
     $('colorSeg').addEventListener('click', (e) => {
+      const er = e.target.closest('[data-er]');
+      if (er) return setEraser(er.dataset.er);
       const b = e.target.closest('[data-color]');
       if (!b) return;
       if (tool.kind === 'eraser') tool.kind = prefs.pen;
@@ -150,6 +161,8 @@ export const Reader = (() => {
 
   const icon = (id) => `<svg aria-hidden="true" viewBox="0 0 24 24"><path d="${ICONS[id]}"/></svg>`;
 
+  const penIcon = (id) => icon(ICONS[id] ? id : { sketch: 'pencil', ink: 'pen' }[Ink.PENS[id].group] || Ink.PENS[id].group);
+
   function selectTool(id) {
     tool.kind = id;
     if (id !== 'eraser') {
@@ -158,6 +171,12 @@ export const Reader = (() => {
     }
     savePrefs();
     updateTools();
+  }
+
+  function setEraser(mode) {
+    prefs.eraser = mode;
+    selectTool('eraser');
+    UI.toast(ERASERS[mode][1]);
   }
 
   function setTilt(on) {
@@ -172,14 +191,19 @@ export const Reader = (() => {
   function updateTools(keepColorInput) {
     const seg = $('toolSeg');
     const recent = prefs.recent.filter((x) => Ink.PENS[x]);
-    seg.innerHTML = recent.map((id) => `<button data-tool="${id}" title="${Ink.PENS[id].label}" aria-label="${Ink.PENS[id].label}" aria-pressed="${tool.kind === id}" class="${tool.kind === id ? 'on' : ''}">${icon(id)}<b class="ink-dot" style="background:${penColor(id)}"></b></button>`).join('')
-      + `<button data-tool="eraser" title="Eraser (${prefs.eraser === 'stroke' ? 'whole strokes' : 'partial'}) – tap again to switch" aria-label="Eraser, ${prefs.eraser === 'stroke' ? 'whole strokes' : 'partial'}" aria-pressed="${tool.kind === 'eraser'}" class="${tool.kind === 'eraser' ? 'on' : ''}">${icon(prefs.eraser === 'stroke' ? 'eraser' : 'eraserP')}</button>`
+    seg.innerHTML = recent.map((id) => `<button data-tool="${id}" title="${Ink.PENS[id].label}" aria-label="${Ink.PENS[id].label}" aria-pressed="${tool.kind === id}" class="${tool.kind === id ? 'on' : ''}">${penIcon(id)}<b class="ink-dot" style="background:${penColor(id)}"></b></button>`).join('')
+      + `<button data-tool="eraser" title="Eraser" aria-label="Eraser, ${ERASERS[prefs.eraser][0]}" aria-pressed="${tool.kind === 'eraser'}" class="${tool.kind === 'eraser' ? 'on' : ''}">${icon(ERASERS[prefs.eraser][2])}</button>`
       + `<button data-tool="case" title="All pens" aria-label="All pens" aria-haspopup="dialog" class="case-btn"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h16v12H4z M8 7V5h8v2 M8 11v4 M12 11v4 M16 11v4"/></svg></button>`;
     const id = tool.kind === 'eraser' ? prefs.pen : tool.kind;
     const cur = penColor(id);
+    Ink.warm(id, cur);
     const list = palette(id);
     const custom = !list.includes(cur);
-    if (!keepColorInput) {
+    if (tool.kind === 'eraser') {         // the colours make way for the eraser's modes
+      $('colorSeg').innerHTML = Object.keys(ERASERS).map((m) => `<button class="mode${prefs.eraser === m ? ' on' : ''}" data-er="${m}" title="${ERASERS[m][1]}" aria-pressed="${prefs.eraser === m}">${ERASERS[m][0]}</button>`).join('');
+      $('colorSeg').setAttribute('aria-label', 'Eraser mode');
+    } else if (!keepColorInput) {
+      $('colorSeg').setAttribute('aria-label', 'Ink colour');
       $('colorSeg').innerHTML = list
         .map((c) => `<button class="swatch${tool.kind !== 'eraser' && cur === c ? ' on' : ''}" data-color="${c}" style="background:${c}" aria-label="Ink ${c}" aria-pressed="${tool.kind !== 'eraser' && cur === c}"></button>`)
         .join('') + `<label class="swatch custom-ink${custom && tool.kind !== 'eraser' ? ' on' : ''}" title="Any colour" style="${custom ? 'background:' + cur : ''}"><input type="color" aria-label="Any ink colour" value="${/^#[0-9a-f]{6}$/i.test(cur) ? cur : '#000000'}"></label>`;
@@ -211,49 +235,71 @@ export const Reader = (() => {
       pts.push(x, y, pr);
       if (tl) tl.push(t < 0.5 ? 0.85 : 0.3, -0.9);
     }
-    const s = { tool: id, color, size: Ink.PENS[id].sizes[size] * 2.2, pts, seed: 7 };
+    // broad brushes are shown scaled down so that every sample fits its tile
+    const P = Ink.PENS[id], reach = P.kind === 'stamp' && P.w ? (P.w[0] + P.w[1]) * (1 + (P.sc || 0)) : P.kind === 'glow' ? P.halo : P.kind === 'rake' ? 5 : 2;
+    const s = { tool: id, color, size: Math.min(P.sizes[size] * 2.2, 190 / reach), pts, seed: 7 };
     if (tl) s.tl = tl;
     return s;
   }
+  let caseGroup = null;
   function openPenCase(anchor) {
     const back = document.createElement('div');
     back.className = 'menu-backdrop';
-    const tiles = Ink.ORDER.map((id) => `<button class="pen-tile${tool.kind === id ? ' on' : ''}" data-pen="${id}"><canvas></canvas><span>${icon(id)}${Ink.PENS[id].label}</span></button>`).join('');
+    if (!caseGroup) caseGroup = Ink.PENS[prefs.pen].group;
     back.innerHTML = `<div class="pen-case">
-      <div class="pen-grid">${tiles}</div>
-      <div class="pen-opts">
-        <div><span>Eraser</span><div class="chips"><button class="chip${prefs.eraser === 'stroke' ? ' on' : ''}" data-er="stroke">Whole strokes</button><button class="chip${prefs.eraser === 'partial' ? ' on' : ''}" data-er="partial">Partial</button></div></div>
-        <label class="switch-row"><span><b>Tilt shading</b><em>Lean the Apple Pencil to shade with the pencil, broaden brush, marker and watercolour, and turn the fountain / calligraphy nib. The samples show the tilted half on the right.</em></span><input type="checkbox"${prefs.tilt ? ' checked' : ''}></label>
+      <div class="pen-sets" role="tablist" aria-label="Pen sets">${Ink.GROUPS.map((g) => `<button role="tab" data-set="${g.id}">${g.label}</button>`).join('')}</div>
+      <div class="pen-main">
+        <div class="pen-grid" role="tabpanel"></div>
+        <div class="pen-opts">
+          <label class="switch-row"><span><b>Tilt shading</b><em>Lean the Apple Pencil to shade with pencils and charcoal, broaden brushes and turn the nibs. Samples show the tilted half on the right.</em></span><input type="checkbox"${prefs.tilt ? ' checked' : ''}></label>
+        </div>
       </div></div>`;
-    UI.present(back, { label: 'Pens', focus: '.pen-tile.on, .pen-tile' });
-    const box = back.firstElementChild;
+    UI.present(back, { label: 'Pens', focus: false });
+    const box = back.firstElementChild, grid = box.querySelector('.pen-grid');
     const r = anchor.getBoundingClientRect();
-    const w = Math.min(560, innerWidth - 24);
+    const w = Math.min(720, innerWidth - 24);
     box.style.width = w + 'px';
     box.style.left = clamp(r.left + r.width / 2 - w / 2, 12, innerWidth - w - 12) + 'px';
     box.style.top = r.bottom + 10 + 'px';
     const k = Math.min(2, window.devicePixelRatio || 1);
-    const draw = () => box.querySelectorAll('.pen-tile').forEach((t) => {
+    const draw = () => grid.querySelectorAll('.pen-tile').forEach((t) => {
       const id = t.dataset.pen, c = t.querySelector('canvas');
       const cw = c.clientWidth || 160, ch = c.clientHeight || 54;
       c.width = cw * k; c.height = ch * k;
       const ctx = c.getContext('2d');
-      ctx.fillStyle = Ink.DEFAULT_PAGE; ctx.fillRect(0, 0, c.width, c.height);
+      ctx.fillStyle = Ink.PENS[id].palette === 'light' || penColor(id) === '#ffffff' ? '#22252e' : Ink.DEFAULT_PAGE;
+      ctx.fillRect(0, 0, c.width, c.height);
       ctx.scale(c.width / 1000, c.height / 300);
-      const s = sampleStroke(id, penColor(id), penSize(id), prefs.tilt);
-      Ink.drawStroke(ctx, s);
+      Ink.drawStroke(ctx, sampleStroke(id, penColor(id), penSize(id), prefs.tilt));
     });
-    draw();
+    const show = (id) => {
+      caseGroup = id;
+      box.querySelectorAll('[data-set]').forEach((b) => {
+        const on = b.dataset.set === id;
+        b.classList.toggle('on', on); b.setAttribute('aria-selected', on); b.tabIndex = on ? 0 : -1;
+        if (on) b.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      });
+      grid.innerHTML = Ink.GROUPS.find((g) => g.id === id).pens.map((x) => `<button class="pen-tile${tool.kind === x ? ' on' : ''}" data-pen="${x}" aria-pressed="${tool.kind === x}"><canvas></canvas><span>${Ink.PENS[x].label}</span></button>`).join('');
+      grid.scrollTop = 0;
+      draw();
+    };
+    show(caseGroup);
+    (grid.querySelector('.on') || grid.firstElementChild).focus({ preventScroll: true });
     const close = () => UI.closeBackdrop(back);
     back.addEventListener('pointerdown', (e) => { if (e.target === back) close(); });
     box.addEventListener('click', (e) => {
+      const g = e.target.closest('[data-set]');
+      if (g) return show(g.dataset.set);
       const t = e.target.closest('[data-pen]');
-      if (t) { selectTool(t.dataset.pen); close(); return; }
-      const er = e.target.closest('[data-er]');
-      if (er) {
-        prefs.eraser = er.dataset.er; tool.kind = 'eraser'; savePrefs(); updateTools();
-        box.querySelectorAll('[data-er]').forEach((b) => b.classList.toggle('on', b === er));
-      }
+      if (t) { selectTool(t.dataset.pen); close(); }
+    });
+    box.querySelector('.pen-sets').addEventListener('keydown', (e) => {
+      const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
+      if (!step) return;
+      e.preventDefault();
+      const n = Ink.GROUPS.length, i = Ink.GROUPS.findIndex((g) => g.id === caseGroup);
+      show(Ink.GROUPS[(i + step + n) % n].id);
+      box.querySelector('[data-set].on').focus();
     });
     box.querySelector('input[type=checkbox]').addEventListener('change', (e) => { setTilt(e.target.checked); draw(); });
   }
@@ -267,7 +313,7 @@ export const Reader = (() => {
     const loaded = await Promise.all(b.pages.map((id) => DB.get('pages', id)));
     pages = loaded.map((p, i) => p || { id: b.pages[i], bookId: b.id, strokes: [] });
     if (!pages.length) addPage();
-    paperSpec = { paper: b.paper, color: b.pageColor, fade: b.pageFade, img: await Covers.loadImage(b.pageImage) };
+    paperSpec = { paper: b.paper, color: b.pageColor, fade: b.pageFade, texture: b.pageTexture, grain: b.pageGrain, img: await Covers.loadImage(b.pageImage) };
     for (const w of [leftWrap, rightWrap]) w.style.background = b.pageColor || '';
     titleEl.textContent = b.title;
     boardL.style.cssText = Covers.boardStyle(b);
@@ -439,6 +485,20 @@ export const Reader = (() => {
     ctx.setTransform(w / PW, 0, 0, h / PH, 0, 0);
     Ink.renderPage(ctx, pages[index].strokes, paperSpec);
   }
+  // Redraw only the part of the page inside box (page units), so erasing stays quick on a full page.
+  function renderRegion(box) {
+    const w = pageCanvas.width, h = pageCanvas.height, kx = w / PW, ky = h / PH;
+    const x0 = Math.floor(clamp(box[0], 0, PW) * kx), y0 = Math.floor(clamp(box[1], 0, PH) * ky);
+    const x1 = Math.ceil(clamp(box[2], 0, PW) * kx), y1 = Math.ceil(clamp(box[3], 0, PH) * ky);
+    if (x1 <= x0 || y1 <= y0) return;
+    const ctx = pageCanvas.getContext('2d');
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.beginPath(); ctx.rect(x0, y0, x1 - x0, y1 - y0); ctx.clip();
+    ctx.setTransform(kx, 0, 0, ky, 0, 0);
+    Ink.renderPage(ctx, pages[index].strokes, paperSpec, [x0 / kx, y0 / ky, x1 / kx, y1 / ky]);
+    ctx.restore();
+  }
 
   // ------------------------------------------------------------------ pointer routing
   function capture(id) { try { stage.setPointerCapture(id); } catch (_) {} }
@@ -451,16 +511,23 @@ export const Reader = (() => {
     const pt = sp(e);
 
     if (e.pointerType === 'pen') {
-      if (mode === 'flip' || mode === 'flipAnim' || mode === 'pinch') return;
-      if (mode === 'draw') { if (drawIsPen) return; discardStroke(); }
-      mode = null;
+      // The Pencil always wins: whatever a palm or finger had started gives way at once.
+      penAt = performance.now();
+      if (mode === 'draw') { if (drawIsPen) endDraw(); else discardStroke(); }
+      else if (mode === 'flipAnim') flip.finish();
+      else if (mode === 'flip') finishFlip(false);
+      else if (mode === 'pinch') { zoom.s = pinch.s0; zoom.tx = pinch.tx0; zoom.ty = pinch.ty0; pinch = null; applyZoom(); }
+      if (zoomFinish) zoomFinish();
+      touches.clear();
+      mode = null; flip = null; pan = null;
       capture(e.pointerId);
       startDraw(e);
       return;
     }
 
+    // palm rejection: ignore touches while the Pencil is down and just after it lifts
+    if (e.pointerType === 'touch' && ((mode === 'draw' && drawIsPen) || performance.now() - penAt < 400)) return;
     if (e.pointerType === 'touch') touches.set(e.pointerId, pt);
-    if (mode === 'draw' && drawIsPen) return;          // palm rejection while the Pencil is down
     if (mode === 'flipAnim') return;
     if (e.pointerType === 'touch' && touches.size >= 2) {
       if (mode === 'flip') return;
@@ -508,6 +575,7 @@ export const Reader = (() => {
   function onUp(e) {
     const cancelled = e.type === 'pointercancel';
     touches.delete(e.pointerId);
+    if (e.pointerType === 'pen') penAt = performance.now();
     switch (mode) {
       case 'draw':
         if (e.pointerId === drawPtr) { if (cancelled && !drawIsPen) discardStroke(); else endDraw(); }
@@ -571,9 +639,14 @@ export const Reader = (() => {
     drawIsPen = e.pointerType === 'pen';
     drawRect = pageCanvas.getBoundingClientRect();
     clearLive();
+    const look = tool.kind === 'eraser' ? { blend: 'normal', opacity: 1 } : Ink.liveStyle(tool.kind);
+    liveCanvas.style.mixBlendMode = look.blend;
+    liveCanvas.style.opacity = look.opacity;
     if (tool.kind === 'eraser') {
       const page = pages[index];
-      stroke = prefs.eraser === 'partial' ? { erase: true, partial: true, before: page.strokes.slice() } : { erase: true, removed: [] };
+      if (prefs.eraser === 'lasso') stroke = { erase: true, partial: true, before: page.strokes.slice(), poly: [] };
+      else if (prefs.eraser === 'partial') stroke = { erase: true, partial: true, before: page.strokes.slice() };
+      else stroke = { erase: true, removed: [] };
       eraseAt(lp(e));
       return;
     }
@@ -582,7 +655,6 @@ export const Reader = (() => {
     if (Ink.PENS[id].kind === 'stamp') stroke.seed = 1 + Math.floor(Math.random() * 9999);
     if (prefs.tilt && drawIsPen) stroke.tl = [];
     liveState = { i: 0, carry: 0, k: 0 };
-    liveCanvas.style.mixBlendMode = Ink.PENS[id].multiply ? 'multiply' : 'normal';
     pushPts(e);
     scheduleLive();
   }
@@ -610,15 +682,22 @@ export const Reader = (() => {
     liveRAF = requestAnimationFrame(() => {
       liveRAF = 0;
       const ctx = liveCanvas.getContext('2d');
-      if (stroke && stroke.erase && eraseDirty) { eraseDirty = false; renderPage(); }
-      const stamp = stroke && !stroke.erase && Ink.PENS[stroke.tool].kind === 'stamp';
-      if (!stamp) {                       // stamp pens add only their new dabs; others redraw the stroke
+      if (eraseBox) { const b = eraseBox; eraseBox = null; renderRegion(b); }
+      const inc = stroke && !stroke.erase && Ink.isIncremental(stroke.tool);
+      if (!inc) {                         // most pens add only what is new; a few redraw the whole stroke
         ctx.setTransform(1, 0, 0, 1, 0, 0);
         ctx.clearRect(0, 0, liveCanvas.width, liveCanvas.height);
       }
       if (!stroke) return;
       ctx.setTransform(liveCanvas.width / PW, 0, 0, liveCanvas.height / PH, 0, 0);
       if (stroke.erase) {                 // show the eraser's reach
+        if (stroke.poly) {
+          ctx.beginPath();
+          for (const [x, y] of stroke.poly) ctx.lineTo(x, y);
+          ctx.fillStyle = 'rgba(226,184,102,.16)'; ctx.fill();
+          ctx.closePath(); ctx.setLineDash([12, 9]); ctx.lineWidth = 3; ctx.strokeStyle = 'rgba(150,105,30,.95)'; ctx.stroke(); ctx.setLineDash([]);
+          return;
+        }
         if (!eraserAt) return;
         ctx.beginPath();
         ctx.arc(eraserAt[0], eraserAt[1], ERASER_SIZES[prefs.eraserSize], 0, Math.PI * 2);
@@ -626,7 +705,7 @@ export const Reader = (() => {
         ctx.fillStyle = 'rgba(255,255,255,.25)'; ctx.fill();
         return;
       }
-      Ink.drawStroke(ctx, stroke, stamp ? liveState : undefined);
+      Ink.drawStroke(ctx, stroke, inc ? liveState : undefined);
     });
   }
   function clearLive() {
@@ -635,7 +714,9 @@ export const Reader = (() => {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, liveCanvas.width, liveCanvas.height);
   }
+  const markDirty = (b) => { eraseBox = eraseBox ? [Math.min(eraseBox[0], b[0]), Math.min(eraseBox[1], b[1]), Math.max(eraseBox[2], b[2]), Math.max(eraseBox[3], b[3])] : b; };
   function eraseAt([x, y]) {
+    if (stroke.poly) { stroke.poly.push([x, y]); scheduleLive(); return; }
     const page = pages[index];
     const r = ERASER_SIZES[prefs.eraserSize];
     eraserAt = [x, y];
@@ -644,16 +725,16 @@ export const Reader = (() => {
       const out = [];
       for (const s of page.strokes) {
         const pieces = Ink.cut(s, x, y, r);
-        if (pieces) { changed = true; out.push(...pieces); } else out.push(s);
+        if (pieces) { changed = true; markDirty(Ink.bounds(s)); out.push(...pieces); } else out.push(s);
       }
-      if (changed) { page.strokes = out; eraseDirty = true; }
+      if (changed) page.strokes = out;
     } else {
       const strokes = page.strokes;
       for (let i = strokes.length - 1; i >= 0; i--) {
         if (Ink.hit(strokes[i], x, y, r)) {
           stroke.removed.push([i, strokes[i]]);
+          markDirty(Ink.bounds(strokes[i]));
           strokes.splice(i, 1);
-          eraseDirty = true;
         }
       }
     }
@@ -662,7 +743,14 @@ export const Reader = (() => {
   function endDraw() {
     const page = pages[index];
     if (stroke && stroke.erase) {
-      if (eraseDirty) { eraseDirty = false; renderPage(); }
+      if (stroke.poly && stroke.poly.length > 2) {
+        page.strokes = page.strokes.flatMap((s) => {
+          const pieces = Ink.cutInside(s, stroke.poly);
+          if (pieces) markDirty(Ink.bounds(s));
+          return pieces || [s];
+        });
+      }
+      if (eraseBox) { const b = eraseBox; eraseBox = null; renderRegion(b); }
       const changed = stroke.partial ? page.strokes.length !== stroke.before.length || page.strokes.some((s, i) => s !== stroke.before[i]) : stroke.removed.length;
       if (changed) {
         pushHistory(page, stroke.partial ? { type: 'snap', before: stroke.before, after: page.strokes.slice() } : { type: 'erase', items: stroke.removed });
@@ -682,7 +770,7 @@ export const Reader = (() => {
     stroke = null; mode = null; drawPtr = null;
   }
   function discardStroke() {
-    eraserAt = null; eraseDirty = false;
+    eraserAt = null; eraseBox = null;
     if (stroke && stroke.partial) {
       pages[index].strokes = stroke.before;
       renderPage();
@@ -745,9 +833,15 @@ export const Reader = (() => {
   function serial(page) {
     return { id: page.id, bookId: page.bookId, strokes: page.strokes.map((s) => ({ ...s })) };
   }
+  // Saving copies the whole page, so it waits for a pause instead of landing on the next stroke.
   function save(page) {
     clearTimeout(saveTimers.get(page.id));
-    saveTimers.set(page.id, setTimeout(() => { saveTimers.delete(page.id); DB.put('pages', serial(page)); }, 300));
+    const attempt = () => {
+      if (mode === 'draw') { saveTimers.set(page.id, setTimeout(attempt, 500)); return; }
+      saveTimers.delete(page.id);
+      DB.put('pages', serial(page));
+    };
+    saveTimers.set(page.id, setTimeout(attempt, 900));
   }
   function flushSaves() {
     for (const [id, t] of saveTimers) {
@@ -846,7 +940,9 @@ export const Reader = (() => {
   function animateFlipTo(target, dur, ease, done) {
     mode = 'flipAnim';
     const f = flip, from = { ...f.F }, t0 = performance.now();
+    f.finish = done;
     const step = (now) => {
+      if (flip !== f) return;               // finished early because the Pencil came down
       const k = Math.min(1, (now - t0) / dur), e = ease(k);
       f.F = { x: from.x + (target.x - from.x) * e, y: from.y + (target.y - from.y) * e };
       drawFlip();
@@ -909,6 +1005,13 @@ export const Reader = (() => {
   function animateZoom(to, done) {
     cancelAnimationFrame(zoomRAF);
     const from = { ...zoom }, t0 = performance.now();
+    zoomFinish = () => {
+      cancelAnimationFrame(zoomRAF);
+      zoomFinish = null;
+      Object.assign(zoom, { s: to.s, tx: to.tx, ty: to.ty });
+      applyZoom();
+      if (done) done();
+    };
     const step = (now) => {
       const k = Math.min(1, (now - t0) / 240), e = easeOut(k);
       zoom.s = from.s + (to.s - from.s) * e;
@@ -916,12 +1019,13 @@ export const Reader = (() => {
       zoom.ty = from.ty + (to.ty - from.ty) * e;
       applyZoom();
       if (k < 1) zoomRAF = requestAnimationFrame(step);
-      else done && done();
+      else { zoomFinish = null; if (done) done(); }
     };
     zoomRAF = requestAnimationFrame(step);
   }
   function resetZoom() {
     cancelAnimationFrame(zoomRAF);
+    zoomFinish = null;
     const was = zoom.s;
     zoom.s = 1; zoom.tx = 0; zoom.ty = 0;
     applyZoom();

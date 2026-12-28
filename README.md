@@ -20,22 +20,26 @@ but won't open without it. To make it fully offline on the iPad, host the folder
 
 ## Pens
 
-Nine built-in pens, each remembering its own colour and size (3 sizes; the rainbow swatch picks any colour):
-Gel pen, Ballpoint, Fountain pen, Calligraphy, Brush pen, Pencil, Marker, Highlighter, Watercolour.
-The toolbar shows your three most recent pens; the case button opens all of them with live samples.
+83 built-in pens and brushes in 12 sets: Sketching, Inking, Calligraphy, Markers, Charcoal & pastel, Painting,
+Water, Airbrush & spray, Textures, Nature, Light, Lines & patterns. Each remembers its own colour and size
+(3 sizes; the rainbow swatch picks any colour). The toolbar shows your three most recent pens; the case button
+opens all of them with live samples. They are original brushes drawn in code; Procreate brush files can't be imported.
 
-- **Pressure**: the pens, pencil, brush and watercolour respond to Apple Pencil pressure (width, and darkness for pencil/watercolour). Marker and highlighter lay down an even line, like the real thing.
-- **Tilt** (toolbar button or the switch in the pen case, off by default): when on, the Pencil's angle is
-  recorded with each stroke. Lean it over to shade with the pencil, broaden the brush pen, marker and
-  watercolour, and turn the fountain / calligraphy nib with the way the Pencil leans. Strokes keep the
-  look they were drawn with when you switch it later.
-- **Eraser**: whole strokes, or partial (rubs out only what it touches). Tap the eraser again, or use the
-  pen case, to switch.
+- **Pressure** changes width and/or darkness on most pens. A few (fineliner, monoline, marker, highlighter,
+  dashed lines) are even on purpose.
+- **Tilt** (toolbar button or the switch in the pen case, off by default) records the Pencil's angle with each
+  stroke: lean over to shade with pencils and charcoal, broaden brushes and turn the nibs.
+- **Eraser**: pick it and the colours are replaced by three modes. *Stroke* removes whole strokes, *Area* rubs
+  out only what it touches, *Lasso* clears whatever you circle.
+- **Palm rejection**: the Pencil always wins over a resting hand, and touches just after it lifts are ignored.
+
+To add a pen, add an entry to `PENS` and its id to a set in `GROUPS` in `js/pens.js`.
 
 ## Customising
 
 - **A book** (long-press → Change cover…): *Cover* tab sets any colour (swatches or the rainbow swatch for
-  any colour), a texture, or a picture. *Pages* tab sets the page colour, lines (lined/dotted/grid/blank),
+  any colour), a texture, or a picture. *Pages* tab sets the page colour, paper texture
+  (watercolour, laid, linen, canvas, washi and more) with a strength slider, lines (lined/dotted/grid/blank),
   and a page picture with a strength slider. Lines switch to light ink automatically on dark pages.
 - **The shelf** (palette button, top right): shelf name; wall colour, finish or picture; shelf colour,
   finish (wood grain / painted / stone) or picture.
@@ -97,4 +101,5 @@ Nothing is uploaded. Notes:
 - `js/shelf.js`: 3D book carousel, long-press menu, drag-to-reorder.
 - `js/app.js`: entry point; book management, backups and the open/close book animations.
 - `sw.js`, `manifest.webmanifest`, `icons/`: offline cache and Home Screen app.
+- `js/pens.js`: the brush library. `js/textures.js`: brush shapes and paper textures, generated in code.
 - `js/ink.js`, `js/covers.js`, `js/ui.js`, `js/db.js`: strokes and paper, cover styles, sheets/menus, storage.

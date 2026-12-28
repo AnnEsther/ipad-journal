@@ -1,5 +1,8 @@
 // Page paper + stroke rendering. All coordinates are in logical page units (PW x PH),
 // so drawings are resolution independent.
+import { PENS, GROUPS, PALETTES } from './pens.js';
+import { dabs, hash, paperTile } from './textures.js';
+
 export const Ink = (() => {
   const PW = 1000, PH = 1400;
 
@@ -9,7 +12,8 @@ export const Ink = (() => {
     return (0.299 * ((n >> 16) & 255) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255;
   };
 
-  // spec: a paper style name, or { paper, color, img (decoded image), fade (0..1 picture strength) }
+  // spec: a paper style name, or { paper, color, img (decoded image), fade (0..1 picture strength),
+  //         texture (a name from PAPER_TEXTURES), grain (0..1 texture strength) }
   function drawPaper(ctx, spec) {
     const o = typeof spec === 'string' ? { paper: spec } : spec || {};
     const paper = o.paper || 'blank';
@@ -23,6 +27,14 @@ export const Ink = (() => {
       ctx.save();
       ctx.globalAlpha = o.fade == null ? 1 : o.fade;
       ctx.drawImage(o.img, (PW - w) / 2, (PH - h) / 2, w, h);
+      ctx.restore();
+    }
+    const tile = paperTile(o.texture);
+    if (tile) {
+      ctx.save();
+      ctx.globalAlpha = (o.grain == null ? 0.45 : o.grain) * (dark ? 0.35 : 1);   // highlights glare on dark paper
+      ctx.fillStyle = ctx.createPattern(tile, 'repeat');
+      ctx.fillRect(0, 0, PW, PH);
       ctx.restore();
     }
     const g = ctx.createRadialGradient(PW / 2, PH / 2, PH * 0.25, PW / 2, PH / 2, PH * 0.8);
@@ -63,26 +75,12 @@ export const Ink = (() => {
   // tl is only recorded when tilt is switched on and an Apple Pencil is used. altitude is 0..1
   // (1 = pencil upright, ~0.3 = lying on its side), azimuth is the direction it leans, in radians.
   //
-  // Engines:
-  //   line  - round, pressure-sized segments (gel pen, ballpoint, brush pen)
-  //   nib   - a flat nib swept along the path, so width depends on direction (fountain, calligraphy)
-  //   flat  - one even translucent path (marker, highlighter)
-  //   stamp - textured dabs stamped along the path (pencil, watercolour)
-  const PENS = {
-    pen:      { label: 'Gel pen',      kind: 'line',  sizes: [2.5, 4.5, 8],  palette: 'ink', w: (s, p) => s * (0.35 + p * 1.3) },
-    ball:     { label: 'Ballpoint',    kind: 'line',  sizes: [1.6, 2.6, 4],  palette: 'ink', w: (s, p) => s * (0.8 + p * 0.4) },
-    fountain: { label: 'Fountain pen', kind: 'nib',   sizes: [2, 3.5, 6],    palette: 'ink', nib: 1.05, core: 0.45, angle: -0.6 },
-    callig:   { label: 'Calligraphy',  kind: 'nib',   sizes: [4, 7, 12],     palette: 'ink', nib: 1.5, core: 0.12, angle: -0.785 },
-    brush:    { label: 'Brush pen',    kind: 'line',  sizes: [3, 6, 11],     palette: 'ink', w: (s, p) => s * (0.1 + p * 2.3), taper: true, tiltW: 1.4 },
-    pencil:   { label: 'Pencil',       kind: 'stamp', sizes: [3.5, 6, 10],   palette: 'pencil', dab: 'grain' },
-    marker:   { label: 'Marker',       kind: 'flat',  sizes: [5, 9, 15],     palette: 'ink', alpha: 0.86, wk: 1.5 },
-    hl:       { label: 'Highlighter',  kind: 'flat',  sizes: [2.5, 4.5, 8],  palette: 'hl', alpha: 0.38, wk: 4.2, multiply: true, cap: 'butt' },
-    water:    { label: 'Watercolour',  kind: 'stamp', sizes: [12, 22, 38],   palette: 'water', dab: 'soft', multiply: true },
-  };
-  const ORDER = ['pen', 'ball', 'fountain', 'callig', 'brush', 'pencil', 'marker', 'hl', 'water'];
+  // The pens themselves are in pens.js; this file is the engines that draw them.
+  //
+  // Every engine takes an optional live state `st`. With it, only the part of the stroke that is new
+  // since the last call is drawn, so a long stroke costs no more per frame than a short one.
   const pen = (s) => PENS[s.tool] || PENS.pen;
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
-  const hash = (i, seed) => { const x = Math.sin(i * 12.9898 + seed * 78.233) * 43758.5453; return x - Math.floor(x); };
   // how far the Pencil is tipped over, 0 = writing position, 1 = lying on its side
   const shadeOf = (alt) => clamp((0.72 - alt) / 0.45, 0, 1);
 
@@ -97,20 +95,23 @@ export const Ink = (() => {
     if (n > 1) ctx.lineTo(p[(n - 1) * 3], p[(n - 1) * 3 + 1]);
   }
 
-  function lineStroke(ctx, s, P) {
+  function lineStroke(ctx, s, P, st) {
     const p = s.pts, n = p.length / 3, tl = s.tl;
     const W = (i) => {
       let w = P.w(s.size, p[i * 3 + 2]);
       if (tl && P.tiltW) w *= 1 + shadeOf(tl[i * 2]) * P.tiltW;
-      if (P.taper) w *= 0.2 + 0.8 * Math.min(1, (i + 1) / 7, (n - i) / 7);
+      // while drawing, the end isn't known yet, so only the start tapers
+      if (P.taper) w *= 0.2 + 0.8 * Math.min(1, (i + 1) / 7, st ? 1 : (n - i) / 7);
       return Math.max(0.3, w);
     };
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.strokeStyle = ctx.fillStyle = s.color;
     if (n === 1) { ctx.beginPath(); ctx.arc(p[0], p[1], W(0) / 2, 0, Math.PI * 2); ctx.fill(); return; }
-    let px = p[0], py = p[1], mx = px, my = py;
-    for (let i = 1; i < n; i++) {
+    const from = Math.max(1, st ? st.i : 1);
+    let px = p[from * 3 - 3], py = p[from * 3 - 2];
+    let mx = from > 1 ? (p[from * 3 - 6] + px) / 2 : px, my = from > 1 ? (p[from * 3 - 5] + py) / 2 : py;
+    for (let i = from; i < n; i++) {
       const x = p[i * 3], y = p[i * 3 + 1];
       const nx = (px + x) / 2, ny = (py + y) / 2;
       ctx.lineWidth = (W(i - 1) + W(i)) / 2;
@@ -119,9 +120,10 @@ export const Ink = (() => {
     }
     ctx.lineWidth = W(n - 1);
     ctx.beginPath(); ctx.moveTo(mx, my); ctx.lineTo(px, py); ctx.stroke();
+    if (st) st.i = n;
   }
 
-  function nibStroke(ctx, s, P) {
+  function nibStroke(ctx, s, P, st) {
     const p = s.pts, n = p.length / 3, tl = s.tl;
     // With tilt, the nib's edge turns with the Pencil (perpendicular to the way it leans).
     const ang = (i) => (tl && tl[i * 2] < 0.95 ? tl[i * 2 + 1] + Math.PI / 2 : P.angle); // upright has no lean direction
@@ -129,7 +131,8 @@ export const Ink = (() => {
     ctx.fillStyle = ctx.strokeStyle = s.color;
     ctx.beginPath();
     const q = new Array(8);
-    for (let i = 0; i < n; i++) {
+    const from = st ? st.i : 0;
+    for (let i = from; i < n; i++) {
       const j = i ? i - 1 : 0;
       const a0 = ang(j), h0 = half(j), a1 = ang(i), h1 = half(i);
       let x0 = p[j * 3], y0 = p[j * 3 + 1];
@@ -151,11 +154,17 @@ export const Ink = (() => {
     // a thin round core so strokes running along the nib edge never vanish
     ctx.lineCap = 'round'; ctx.lineJoin = 'round';
     ctx.lineWidth = s.size * P.core;
-    smoothPath(ctx, p, n);
+    if (st && from) {
+      ctx.beginPath(); ctx.moveTo(p[from * 3 - 3], p[from * 3 - 2]);
+      for (let i = from; i < n; i++) ctx.lineTo(p[i * 3], p[i * 3 + 1]);
+    } else smoothPath(ctx, p, n);
     ctx.stroke();
+    if (st) st.i = n;
   }
 
-  function flatStroke(ctx, s, P) {
+  // Drawn live, a translucent stroke is laid down solid and the live canvas itself is made
+  // translucent (see liveStyle), so overlapping pieces don't show as darker joints.
+  function flatStroke(ctx, s, P, st) {
     const p = s.pts, n = p.length / 3, tl = s.tl;
     let w = s.size * P.wk;
     if (tl && !P.multiply) {
@@ -163,99 +172,109 @@ export const Ink = (() => {
       for (let i = 0; i < n; i++) a += shadeOf(tl[i * 2]);
       w *= 1 + (a / n) * 1.2;
     }
-    ctx.globalAlpha = P.alpha;
-    if (P.multiply) ctx.globalCompositeOperation = 'multiply';
+    if (!st) {
+      ctx.globalAlpha = P.alpha;
+      if (P.multiply) ctx.globalCompositeOperation = 'multiply';
+    }
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.strokeStyle = s.color;
     ctx.lineWidth = w;
-    smoothPath(ctx, p, n);
+    if (st && st.i > 1) {
+      const k = (st.i - 2) * 3;
+      smoothPath(ctx, p.slice(k), n - st.i + 2);
+    } else smoothPath(ctx, p, n);
     ctx.stroke();
+    if (st) st.i = n;
+  }
+
+  // ---- whole-path engines: cheap enough to redraw every frame
+  function dashStroke(ctx, s, P) {
+    ctx.lineCap = ctx.lineJoin = 'round';
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = s.size;
+    ctx.setLineDash(P.dash.map((v) => v * s.size));
+    smoothPath(ctx, s.pts, s.pts.length / 3);
+    ctx.stroke();
+  }
+  function rakeStroke(ctx, s, P) {
+    const n = s.pts.length / 3, c = Math.cos(P.angle), v = Math.sin(P.angle);
+    ctx.lineCap = ctx.lineJoin = 'round';
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = s.size * P.lw;
+    for (const o of P.off) {
+      ctx.save();
+      ctx.translate(c * o * s.size, v * o * s.size);
+      smoothPath(ctx, s.pts, n);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+  function glowStroke(ctx, s, P) {
+    ctx.lineCap = ctx.lineJoin = 'round';
+    ctx.strokeStyle = s.color;
+    smoothPath(ctx, s.pts, s.pts.length / 3);
+    for (let k = 5; k > 0; k--) {
+      ctx.globalAlpha = 0.09 + (5 - k) * 0.03;
+      ctx.lineWidth = s.size * (1 + ((P.halo - 1) * k) / 5);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1; ctx.lineWidth = s.size; ctx.stroke();
+    ctx.globalAlpha = P.white; ctx.strokeStyle = '#fff'; ctx.lineWidth = s.size * 0.5; ctx.stroke();
   }
 
   // ---- stamp engine
-  const DAB = 64;
-  const dabCache = new Map();
-  function baseDabs(kind) {
-    const key = 'base|' + kind;
-    if (dabCache.has(key)) return dabCache.get(key);
-    const out = [];
-    const variants = kind === 'grain' ? 4 : 2;
-    for (let v = 0; v < variants; v++) {
-      const c = document.createElement('canvas');
-      c.width = c.height = DAB;
-      const ctx = c.getContext('2d');
-      const img = ctx.createImageData(DAB, DAB);
-      const r = DAB / 2;
-      for (let y = 0; y < DAB; y++) {
-        for (let x = 0; x < DAB; x++) {
-          const d = Math.hypot(x + 0.5 - r, y + 0.5 - r) / r;
-          if (d >= 1) continue;
-          const rnd = hash(x * 131 + y * 7 + v * 977, 3.1);
-          let a;
-          if (kind === 'grain') a = Math.min(1, (1 - d) * 2.2) * (rnd < 0.5 ? rnd * 0.5 : 0.35 + 0.65 * rnd);
-          else a = Math.pow(1 - d, 1.4) * (0.82 + 0.18 * rnd);
-          img.data[(y * DAB + x) * 4 + 3] = Math.round(a * 255);
-        }
-      }
-      ctx.putImageData(img, 0, 0);
-      out.push(c);
-    }
-    dabCache.set(key, out);
-    return out;
-  }
-  function tintedDabs(kind, color) {
-    const key = kind + '|' + color;
-    let t = dabCache.get(key);
-    if (t) return t;
-    t = baseDabs(kind).map((b) => {
-      const c = document.createElement('canvas');
-      c.width = c.height = DAB;
-      const ctx = c.getContext('2d');
-      ctx.drawImage(b, 0, 0);
-      ctx.globalCompositeOperation = 'source-in';
-      ctx.fillStyle = color;
-      ctx.fillRect(0, 0, DAB, DAB);
-      return c;
-    });
-    dabCache.set(key, t);
-    if (dabCache.size > 60) { const k = [...dabCache.keys()].find((x) => !x.startsWith('base|')); dabCache.delete(k); }
-    return t;
-  }
-
-  function dabParams(s, pr, alt, az, k) {
+  function dabParams(s, P, pr, alt, az, k, dir) {
     const seed = s.seed || 1;
     const sh = alt == null ? 0 : shadeOf(alt);
     if (s.tool === 'water') {
       const w = s.size * (0.7 + 0.5 * pr) * (1 + sh * 1.2);
       return { w, h: w, rot: hash(k, seed) * 6.283, a: 0.03 + 0.05 * pr, v: k & 1, gap: Math.max(1, w * 0.1) };
     }
-    // pencil: tipping the Pencil over widens the lead into a broad, lighter shading stroke
-    const w = s.size * (0.55 + 0.55 * pr);
+    if (s.tool === 'pencil') {
+      // tipping the Pencil over widens the lead into a broad, lighter shading stroke
+      const w = s.size * (0.55 + 0.55 * pr);
+      return {
+        w: w * (1 + sh * 6), h: w * (1 + sh * 1.6),
+        rot: alt == null ? hash(k, seed) * 6.283 : az + Math.PI / 2,
+        a: (0.22 + 0.6 * pr) * (1 - sh * 0.62),
+        v: Math.floor(hash(k + 0.5, seed) * 4),
+        gap: Math.max(0.5, w * (1 + sh * 1.6) * 0.22),
+      };
+    }
+    const full = s.size * (P.w[0] + P.w[1] * pr) * (1 + sh * (P.tw || 0));
+    const w = full * (1 - (P.jw || 0) * hash(k + 0.21, seed));
+    let a = (P.a[0] + P.a[1] * pr) * (1 - sh * (P.ta || 0)) * (1 - (P.ja || 0) * hash(k + 0.37, seed));
+    if (P.dry) a *= Math.max(0.12, 1 - k * P.dry);
     return {
-      w: w * (1 + sh * 6), h: w * (1 + sh * 1.6),
-      rot: alt == null ? hash(k, seed) * 6.283 : az + Math.PI / 2,
-      a: (0.22 + 0.6 * pr) * (1 - sh * 0.62),
+      w, h: w * (P.asp || 1),
+      rot: P.rot === 'rand' ? hash(k, seed) * 6.283 : P.rot === 'path' ? dir : P.rot,
+      a: Math.min(1, a),
       v: Math.floor(hash(k + 0.5, seed) * 4),
-      gap: Math.max(0.5, w * (1 + sh * 1.6) * 0.22),
+      dx: P.sc ? (hash(k + 0.61, seed) - 0.5) * 2 * P.sc * full : 0,
+      dy: P.sc ? (hash(k + 0.83, seed) - 0.5) * 2 * P.sc * full : 0,
+      gap: Math.max(0.6, full * P.gap),
     };
   }
 
-  // st = { i, carry } lets the live preview stamp only the new part of a stroke each frame.
   function stampStroke(ctx, s, P, st) {
     const p = s.pts, n = p.length / 3, tl = s.tl;
     if (!n) return;
-    const dabs = tintedDabs(P.dab, s.color);
+    const path = P.rot === 'path';
+    if (path && st && n === 1) return;            // no direction yet: wait for the second point
+    const imgs = dabs(P.dab, s.color);
     if (P.multiply) ctx.globalCompositeOperation = 'multiply';
     const base = ctx.getTransform();
     let k = st ? st.k || 0 : 0;
+    // direction of travel, eased so that small wobbles don't make the brush flutter
+    let ux = st && st.i ? st.ux : n > 1 ? p[3] - p[0] : 1, uy = st && st.i ? st.uy : n > 1 ? p[4] - p[1] : 0;
     const put = (x, y, pr, alt, az) => {
-      const d = dabParams(s, pr, alt, az, k++);
+      const d = dabParams(s, P, pr, alt, az, k++, path ? Math.atan2(uy, ux) : 0);
       ctx.setTransform(base);
-      ctx.translate(x, y);
-      ctx.rotate(d.rot);
+      ctx.translate(x + (d.dx || 0), y + (d.dy || 0));
+      if (d.rot) ctx.rotate(d.rot);
       ctx.globalAlpha = d.a;
-      ctx.drawImage(dabs[d.v % dabs.length], -d.w / 2, -d.h / 2, d.w, d.h);
+      ctx.drawImage(imgs[d.v % imgs.length], -d.w / 2, -d.h / 2, d.w, d.h);
       return d.gap;
     };
     let i0 = st ? st.i : 0, carry = st ? st.carry : 0;
@@ -266,6 +285,10 @@ export const Ink = (() => {
     for (let i = i0; i < n; i++) {
       const x0 = p[i * 3 - 3], y0 = p[i * 3 - 2], x1 = p[i * 3], y1 = p[i * 3 + 1];
       const d = Math.hypot(x1 - x0, y1 - y0);
+      if (path && d) {
+        const e = Math.min(1, d / (s.size * 0.35)), l = Math.hypot(ux, uy) || 1;
+        ux = (ux / l) * (1 - e) + ((x1 - x0) / d) * e; uy = (uy / l) * (1 - e) + ((y1 - y0) / d) * e;
+      }
       let t = carry;
       while (t <= d) {
         const f = d ? t / d : 1;
@@ -277,23 +300,52 @@ export const Ink = (() => {
       carry = t - d;
     }
     ctx.setTransform(base);
-    if (st) { st.i = n; st.carry = carry; st.k = k; }
+    if (st) { st.i = n; st.carry = carry; st.k = k; st.ux = ux; st.uy = uy; }
   }
 
+  const ENGINES = { line: lineStroke, nib: nibStroke, flat: flatStroke, dash: dashStroke, rake: rakeStroke, glow: glowStroke, stamp: stampStroke };
   function drawStroke(ctx, s, st) {
     if (!s.pts.length) return;
     const P = pen(s);
     ctx.save();
-    if (P.kind === 'line') lineStroke(ctx, s, P);
-    else if (P.kind === 'nib') nibStroke(ctx, s, P);
-    else if (P.kind === 'flat') flatStroke(ctx, s, P);
-    else stampStroke(ctx, s, P, st);
+    ENGINES[P.kind](ctx, s, P, st);
     ctx.restore();
   }
+  // Build a brush's dabs ahead of time so its first stroke starts at once.
+  const warm = (id, color) => { if (PENS[id].dab) dabs(PENS[id].dab, color); };
+  // Can this pen be drawn piece by piece while the Pencil moves?
+  const isIncremental = (id) => ['line', 'nib', 'flat', 'stamp'].includes(PENS[id].kind);
+  // How the live canvas is blended over the page while drawing with this pen.
+  const liveStyle = (id) => ({ blend: PENS[id].multiply ? 'multiply' : 'normal', opacity: PENS[id].kind === 'flat' ? PENS[id].alpha : 1 });
 
-  function renderPage(ctx, strokes, paper) {
+  // box = [x0, y0, x1, y1] draws only the strokes that reach into it (the caller clips).
+  function renderPage(ctx, strokes, paper, box) {
     drawPaper(ctx, paper);
-    for (const s of strokes) drawStroke(ctx, s);
+    for (const s of strokes) {
+      if (box) { const b = bounds(s); if (b[0] > box[2] || b[2] < box[0] || b[1] > box[3] || b[3] < box[1]) continue; }
+      drawStroke(ctx, s);
+    }
+  }
+
+  // Everything a stroke can possibly touch, on the generous side. Strokes never change once made.
+  const boundsCache = new WeakMap();
+  function bounds(s) {
+    let b = boundsCache.get(s);
+    if (b) return b;
+    const P = pen(s), p = s.pts;
+    let r;
+    if (P.kind === 'stamp') r = P.w ? s.size * (P.w[0] + P.w[1]) * (1 + (s.tl ? P.tw || 0 : 0)) * (0.75 + (P.sc || 0)) : s.size * (s.tl ? 6 : 1);
+    else if (P.kind === 'rake') r = s.size * (Math.max(...P.off.map(Math.abs)) + P.lw);
+    else if (P.kind === 'glow') r = s.size * P.halo;
+    else r = halfWidth(s) * 2;
+    b = [Infinity, Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < p.length; i += 3) {
+      if (p[i] < b[0]) b[0] = p[i]; if (p[i] > b[2]) b[2] = p[i];
+      if (p[i + 1] < b[1]) b[1] = p[i + 1]; if (p[i + 1] > b[3]) b[3] = p[i + 1];
+    }
+    b = [b[0] - r - 2, b[1] - r - 2, b[2] + r + 2, b[3] + r + 2];
+    boundsCache.set(s, b);
+    return b;
   }
 
   // Roughly how far ink reaches from the centre line, for erasing.
@@ -303,7 +355,9 @@ export const Ink = (() => {
     if (P.kind === 'line') h = P.w(s.size, 1) / 2;
     else if (P.kind === 'nib') h = s.size * P.nib * 1.35;
     else if (P.kind === 'flat') h = s.size * P.wk / 2;
-    else h = s.size * 0.6;
+    else if (P.kind === 'dash' || P.kind === 'glow') h = s.size / 2;
+    else if (P.kind === 'rake') h = s.size * Math.max(...P.off.map(Math.abs));
+    else h = s.size * (P.w ? 0.5 * (P.w[0] + P.w[1] * 0.5) + (P.sc || 0) * 0.5 : 0.6);
     return s.tl ? h * 1.6 : h;
   }
 
@@ -316,7 +370,8 @@ export const Ink = (() => {
 
   function hit(s, x, y, r) {
     const p = s.pts, n = p.length / 3;
-    const rr = r + halfWidth(s);
+    const rr = r + halfWidth(s), b = bounds(s);
+    if (x < b[0] - r || x > b[2] + r || y < b[1] - r || y > b[3] + r) return false;
     if (n === 1) return Math.hypot(x - p[0], y - p[1]) < rr;
     for (let i = 1; i < n; i++) {
       if (segDist(x, y, p[i * 3 - 3], p[i * 3 - 2], p[i * 3], p[i * 3 + 1]) < rr) return true;
@@ -329,12 +384,35 @@ export const Ink = (() => {
   function cut(s, x, y, r) {
     const rr = r + halfWidth(s) * 0.5;
     if (!hit(s, x, y, r - halfWidth(s) * 0.5)) return null;
+    return split(s, (px, py) => Math.hypot(px - x, py - y) < rr, Math.max(1, rr / 3));
+  }
+  // Lasso eraser: cut away whatever lies inside a closed outline [[x, y], ...].
+  function cutInside(s, poly) {
+    const b = bounds(s);
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const [x, y] of poly) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+    if (b[0] > x1 || b[2] < x0 || b[1] > y1 || b[3] < y0) return null;
+    let touched = false;
+    const inside = (px, py) => {
+      if (px < x0 || px > x1 || py < y0 || py > y1) return false;
+      let c = false;
+      for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+        const [xi, yi] = poly[i], [xj, yj] = poly[j];
+        if (yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi) c = !c;
+      }
+      if (c) touched = true;
+      return c;
+    };
+    const out = split(s, inside, 4);
+    return touched ? out : null;
+  }
+  function split(s, inside, step) {
     const p = s.pts, n = p.length / 3, tl = s.tl;
     const pieces = [];
     let cur = null;
     const r1 = (v) => Math.round(v * 10) / 10, r2 = (v) => Math.round(v * 100) / 100;
     const add = (px, py, pp, a, z) => {
-      if (Math.hypot(px - x, py - y) < rr) { if (cur) { pieces.push(cur); cur = null; } return; }
+      if (inside(px, py)) { if (cur) { pieces.push(cur); cur = null; } return; }
       if (!cur) cur = { pts: [], tl: tl ? [] : null };
       cur.pts.push(r1(px), r1(py), r2(pp));
       if (tl) cur.tl.push(r2(a), r2(z));
@@ -342,7 +420,7 @@ export const Ink = (() => {
     for (let i = 0; i < n; i++) {
       if (i) {
         const x0 = p[i * 3 - 3], y0 = p[i * 3 - 2], x1 = p[i * 3], y1 = p[i * 3 + 1];
-        const steps = Math.floor(Math.hypot(x1 - x0, y1 - y0) / Math.max(1, rr / 3));
+        const steps = Math.floor(Math.hypot(x1 - x0, y1 - y0) / step);
         for (let k = 1; k < steps; k++) {
           const f = k / steps;
           add(x0 + (x1 - x0) * f, y0 + (y1 - y0) * f, p[i * 3 - 1] + (p[i * 3 + 2] - p[i * 3 - 1]) * f,
@@ -359,5 +437,5 @@ export const Ink = (() => {
     });
   }
 
-  return { PW, PH, DEFAULT_PAGE, PENS, ORDER, lum, drawPaper, drawStroke, renderPage, hit, cut, halfWidth };
+  return { PW, PH, DEFAULT_PAGE, PENS, GROUPS, PALETTES, lum, drawPaper, drawStroke, renderPage, bounds, warm, isIncremental, liveStyle, hit, cut, cutInside, halfWidth };
 })();

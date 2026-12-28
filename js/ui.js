@@ -3,6 +3,7 @@ import { App } from './app.js';
 import { Covers } from './covers.js';
 import { Ink } from './ink.js';
 import { Shelf } from './shelf.js';
+import { PAPER_TEXTURES } from './textures.js';
 export const UI = (() => {
   const esc = Covers.esc;
   function el(html) {
@@ -212,6 +213,7 @@ export const UI = (() => {
       title: book.title, color: book.color, texture: book.texture, coverImage: book.coverImage || null,
       paper: book.paper, pageColor: book.pageColor || Ink.DEFAULT_PAGE, pageImage: book.pageImage || null,
       pageFade: book.pageFade == null ? 0.55 : book.pageFade,
+      pageTexture: book.pageTexture || 'smooth', pageGrain: book.pageGrain == null ? 0.45 : book.pageGrain,
     };
     const back = el(`<div class="sheet-backdrop"><div class="sheet">
       <div class="sheet-preview">
@@ -241,10 +243,15 @@ export const UI = (() => {
       if (v) d.color = v.avg; // spine, back and endpapers pick up the picture's colour
     })));
     refs.push(colorRow(field(pb, 'Page colour'), Covers.PAGE_COLORS, () => d.pageColor, upd((v) => { d.pageColor = v; })));
+    refs.push(chipRow(field(pb, 'Paper texture'), PAPER_TEXTURES, () => d.pageTexture, upd((v) => { d.pageTexture = v; })));
+    const grainF = field(pb, 'Texture strength');
+    const grain = el('<input type="range" min="0.1" max="1" step="0.05" aria-label="Texture strength">');
+    grainF.appendChild(grain);
+    grain.addEventListener('input', () => { d.pageGrain = +grain.value; drawPreviewPage(); });
     refs.push(chipRow(field(pb, 'Lines'), Covers.PAPERS, () => d.paper, upd((v) => { d.paper = v; })));
     refs.push(pictureRow(field(pb, 'Page picture'), 1000, 1400, () => d.pageImage, upd((v) => { d.pageImage = v ? v.url : null; })));
     const fadeF = field(pb, 'Picture strength');
-    const fade = el('<input type="range" min="0.1" max="1" step="0.05">');
+    const fade = el('<input type="range" min="0.1" max="1" step="0.05" aria-label="Picture strength">');
     fadeF.appendChild(fade);
     fade.addEventListener('input', () => { d.pageFade = +fade.value; drawPreviewPage(); });
 
@@ -255,11 +262,13 @@ export const UI = (() => {
       pageCv.width = w * k; pageCv.height = h * k;
       const ctx = pageCv.getContext('2d');
       ctx.scale(pageCv.width / Ink.PW, pageCv.height / Ink.PH);
-      Ink.drawPaper(ctx, { paper: d.paper, color: d.pageColor, img: pageImg, fade: d.pageFade });
+      Ink.drawPaper(ctx, { paper: d.paper, color: d.pageColor, img: pageImg, fade: d.pageFade, texture: d.pageTexture, grain: d.pageGrain });
     }
     function refresh() {
       cover.innerHTML = Covers.frontHTML(d);
       refs.forEach((r) => r());
+      grain.value = d.pageGrain;
+      grainF.classList.toggle('hidden', d.pageTexture === 'smooth');
       fade.value = d.pageFade;
       fadeF.classList.toggle('hidden', !d.pageImage);
       drawPreviewPage();
