@@ -1,0 +1,1029 @@
+// Inside a book: drawing, page turning, zooming and the page overview.
+//
+// Input rules
+//   Apple Pencil (pointerType "pen")  -> always draws, anywhere, and never turns pages.
+//   Finger / mouse in the outer ~15% edge zone (zoom = 1) -> grabs the page and turns it.
+//   Two fingers -> pinch zoom / pan. Pinching in from 100% opens the page overview.
+//   One finger elsewhere -> draws if "draw with finger" is on (always for a mouse), else pans when zoomed.
+import { App } from './app.js';
+import { Covers } from './covers.js';
+import { DB } from './db.js';
+import { Flip } from './flip.js';
+import { Ink } from './ink.js';
+import { UI } from './ui.js';
+export const Reader = (() => {
+  const PW = Ink.PW, PH = Ink.PH, ASPECT = PW / PH, M = 10; // M = cover board margin around the pages
+  const PALETTE = {
+    ink: ['#1d1d1f', '#2457c5', '#c62f2f', '#2f7d4a', '#8a5a2b', '#f7f3ea'],
+    pencil: ['#3a3a3c', '#7a7a80', '#2457c5', '#c62f2f', '#2f7d4a', '#d9822b'],
+    hl: ['#ffd84a', '#8ee07a', '#ff9ec4', '#7cc8ff', '#ffb062'],
+    water: ['#2f6fb0', '#d0533f', '#3f8f5a', '#e0a030', '#7a4fa0', '#5a5a5a'],
+  };
+  const ERASER_SIZES = [8, 18, 36];
+  const EDGE = 0.15;
+  const ICONS = {
+    pen: 'M4 20l1-4L16 5l3 3L8 19z M14 7l3 3',
+    ball: 'M4 20l2.2-2.2 M6.2 17.8l1-3.4 9.3-9.3 2.4 2.4-9.3 9.3z M15 6.5l2.4 2.4',
+    fountain: 'M12 2.5l5 7.5-5 11-5-11z M12 10v5 M12 15.2v0',
+    callig: 'M4 20l3-1 10-10-2-2L5 17z M15 7l2-4 4 4-4 2 M4 20l1.5-3.5',
+    brush: 'M14 4.5c2.5-1.5 6 1.5 5 4.5l-5.5 5.5-4-4z M9.5 10.5c-3 .2-5 2.6-5 5.5v3.5H8c3 0 5.4-2 5.5-5',
+    pencil: 'M4 20l1-4L16 5l3 3L8 19z M5 16l3 3 M13.5 7.5l3 3',
+    marker: 'M7 21v-4.5l8.5-11 4 3.5-8.5 11z M7 16.5l4 4 M14 7l4 3.5',
+    hl: 'M14 4l6 6-8 8H7v-5z M4 21h9',
+    water: 'M12 3c3 4 6.5 7.3 6.5 11.2a6.5 6.5 0 01-13 0C5.5 10.3 9 7 12 3z M9 14.5a3 3 0 003 3',
+    eraser: 'M9 20h11 M5 15l8-8 6 6-5 5H9z M9 11l6 6',
+    eraserP: 'M9 20h11 M5 15l8-8 6 6-5 5H9z M9 11l6 6 M3 21l1.5-1.5 M3 18l1 .2',
+  };
+
+  // Tool preferences survive between sessions (per device).
+  const PREF_KEY = 'shelf-tools';
+  const prefs = Object.assign(
+    { pen: 'pen', recent: ['pen', 'pencil', 'hl'], color: {}, size: {}, tilt: false, eraser: 'stroke', eraserSize: 1 },
+    (() => { try { return JSON.parse(localStorage.getItem(PREF_KEY)) || {}; } catch (_) { return {}; } })()
+  );
+  if (!Ink.PENS[prefs.pen]) prefs.pen = 'pen';
+  const savePrefs = () => { try { localStorage.setItem(PREF_KEY, JSON.stringify(prefs)); } catch (_) {} };
+  const palette = (id) => PALETTE[Ink.PENS[id].palette];
+  const penColor = (id) => prefs.color[id] || palette(id)[0];
+  const penSize = (id) => (prefs.size[id] == null ? 1 : prefs.size[id]);
+
+  let el, stage, spread, boardL, boardR, leftWrap, leftCanvas, rightWrap, pageCanvas, liveCanvas, flipCanvas;
+  let indicator, titleEl, overviewEl, ovGrid, ovScroll;
+  let book = null, pages = [], index = 0;
+  const L = { W: 0, H: 0, ox: 0, oy: 0, sw: 0, sh: 0, sx: 0, sy: 0, spread: false };
+  const zoom = { s: 1, tx: 0, ty: 0 };
+  const tool = { kind: prefs.pen };          // a pen id from Ink.PENS, or 'eraser'
+  let liveState = null, eraseDirty = false, eraserAt = null;
+  let fingerDraw = !(navigator.maxTouchPoints > 0);
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const tdpr = Math.min(dpr, 1.5);          // resolution of cached page images used while turning
+  const cache = new Map();
+  let paperImg = null, endImg = null, paperSpec = 'lined';
+  const history = new Map();
+  const saveTimers = new Map();
+
+  // interaction state
+  const touches = new Map();
+  let mode = null;                   // null | draw | flipPending | flip | flipAnim | pinch | pan | ignore
+  let drawPtr = null, drawIsPen = false, drawRect = null, stroke = null;
+  let pinch = null, pan = null, flip = null;
+  let flipRAF = 0, liveRAF = 0, zoomRAF = 0;
+
+  const $ = (id) => document.getElementById(id);
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const easeOut = (t) => 1 - Math.pow(1 - t, 3);
+  const easeInOut = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+  const mk = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
+
+  // ------------------------------------------------------------------ setup
+  function init() {
+    el = $('reader'); stage = $('stage'); spread = $('spread');
+    boardL = $('boardL'); boardR = $('boardR');
+    leftWrap = $('leftPage'); leftCanvas = $('leftCanvas');
+    rightWrap = $('rightPage'); pageCanvas = $('pageCanvas'); liveCanvas = $('liveCanvas');
+    flipCanvas = $('flipCanvas'); indicator = $('pageIndicator'); titleEl = $('readerTitle');
+    overviewEl = $('overview'); ovGrid = $('ovGrid'); ovScroll = $('ovScroll');
+
+    stage.addEventListener('pointerdown', onDown);
+    stage.addEventListener('pointermove', onMove);
+    stage.addEventListener('pointerup', onUp);
+    stage.addEventListener('pointercancel', onUp);
+    stage.addEventListener('wheel', onWheel, { passive: false });
+
+    $('backBtn').addEventListener('click', () => App.closeBook());
+    indicator.addEventListener('click', openOverview);
+    $('pagesBtn').addEventListener('click', openOverview);
+    $('ovDone').addEventListener('click', closeOverview);
+    $('ovCloseBook').addEventListener('click', () => App.closeBook());
+    $('undoBtn').addEventListener('click', undo);
+    $('redoBtn').addEventListener('click', redo);
+    $('fingerBtn').addEventListener('click', () => { fingerDraw = !fingerDraw; updateTools(); });
+    $('toolSeg').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-tool]');
+      if (!b) return;
+      if (b.dataset.tool === 'case') return openPenCase(b);
+      if (b.dataset.tool === 'eraser' && tool.kind === 'eraser') {   // tap the eraser again to switch mode
+        prefs.eraser = prefs.eraser === 'stroke' ? 'partial' : 'stroke';
+        UI.toast(prefs.eraser === 'stroke' ? 'Eraser: whole strokes' : 'Eraser: partial (rubs out just what it touches)');
+      }
+      selectTool(b.dataset.tool);
+    });
+    $('sizeSeg').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-size]');
+      if (!b) return;
+      if (tool.kind === 'eraser') prefs.eraserSize = +b.dataset.size;
+      else prefs.size[tool.kind] = +b.dataset.size;
+      savePrefs(); updateTools();
+    });
+    $('colorSeg').addEventListener('click', (e) => {
+      const b = e.target.closest('[data-color]');
+      if (!b) return;
+      if (tool.kind === 'eraser') tool.kind = prefs.pen;
+      prefs.color[tool.kind] = b.dataset.color;
+      savePrefs(); updateTools();
+    });
+    $('colorSeg').addEventListener('input', (e) => {
+      if (e.target.type !== 'color') return;
+      if (tool.kind === 'eraser') tool.kind = prefs.pen;
+      prefs.color[tool.kind] = e.target.value;
+      savePrefs(); updateTools(true);
+    });
+    $('tiltBtn').addEventListener('click', () => setTilt(!prefs.tilt));
+    initOverviewPinch();
+
+    window.addEventListener('resize', () => { if (book) { resetZoom(); layout(); } });
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('pagehide', flushSaves);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) flushSaves(); });
+  }
+
+  function onKey(e) {
+    if (!book || App.busy || document.querySelector('.sheet-backdrop, .menu-backdrop')) return;
+    const mod = e.metaKey || e.ctrlKey;
+    if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
+    if (mode) return;
+    if (!overviewEl.classList.contains('hidden')) { if (e.key === 'Escape') closeOverview(); return; }
+    if (e.key === 'ArrowRight' || e.key === 'PageDown') autoFlip('fwd');
+    else if (e.key === 'ArrowLeft' || e.key === 'PageUp') autoFlip('back');
+    else if (e.key === 'Escape') App.closeBook();
+  }
+
+  const icon = (id) => `<svg aria-hidden="true" viewBox="0 0 24 24"><path d="${ICONS[id]}"/></svg>`;
+
+  function selectTool(id) {
+    tool.kind = id;
+    if (id !== 'eraser') {
+      prefs.pen = id;
+      prefs.recent = [id, ...prefs.recent.filter((x) => x !== id && Ink.PENS[x])].slice(0, 3);
+    }
+    savePrefs();
+    updateTools();
+  }
+
+  function setTilt(on) {
+    prefs.tilt = on;
+    savePrefs();
+    updateTools();
+    UI.toast(on
+      ? 'Tilt on: lean the Pencil to shade with the pencil, widen brushes and turn the nib'
+      : 'Tilt off: the Pencil’s angle is ignored');
+  }
+
+  function updateTools(keepColorInput) {
+    const seg = $('toolSeg');
+    const recent = prefs.recent.filter((x) => Ink.PENS[x]);
+    seg.innerHTML = recent.map((id) => `<button data-tool="${id}" title="${Ink.PENS[id].label}" aria-label="${Ink.PENS[id].label}" aria-pressed="${tool.kind === id}" class="${tool.kind === id ? 'on' : ''}">${icon(id)}<b class="ink-dot" style="background:${penColor(id)}"></b></button>`).join('')
+      + `<button data-tool="eraser" title="Eraser (${prefs.eraser === 'stroke' ? 'whole strokes' : 'partial'}) – tap again to switch" aria-label="Eraser, ${prefs.eraser === 'stroke' ? 'whole strokes' : 'partial'}" aria-pressed="${tool.kind === 'eraser'}" class="${tool.kind === 'eraser' ? 'on' : ''}">${icon(prefs.eraser === 'stroke' ? 'eraser' : 'eraserP')}</button>`
+      + `<button data-tool="case" title="All pens" aria-label="All pens" aria-haspopup="dialog" class="case-btn"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 7h16v12H4z M8 7V5h8v2 M8 11v4 M12 11v4 M16 11v4"/></svg></button>`;
+    const id = tool.kind === 'eraser' ? prefs.pen : tool.kind;
+    const cur = penColor(id);
+    const list = palette(id);
+    const custom = !list.includes(cur);
+    if (!keepColorInput) {
+      $('colorSeg').innerHTML = list
+        .map((c) => `<button class="swatch${tool.kind !== 'eraser' && cur === c ? ' on' : ''}" data-color="${c}" style="background:${c}" aria-label="Ink ${c}" aria-pressed="${tool.kind !== 'eraser' && cur === c}"></button>`)
+        .join('') + `<label class="swatch custom-ink${custom && tool.kind !== 'eraser' ? ' on' : ''}" title="Any colour" style="${custom ? 'background:' + cur : ''}"><input type="color" aria-label="Any ink colour" value="${/^#[0-9a-f]{6}$/i.test(cur) ? cur : '#000000'}"></label>`;
+    } else {
+      const lab = $('colorSeg').querySelector('.custom-ink');
+      $('colorSeg').querySelectorAll('.swatch').forEach((b) => b.classList.remove('on'));
+      lab.classList.add('on'); lab.style.background = cur;
+    }
+    const si = tool.kind === 'eraser' ? prefs.eraserSize : penSize(tool.kind);
+    $('sizeSeg').querySelectorAll('button').forEach((b) => {
+      b.classList.toggle('on', +b.dataset.size === si);
+      b.setAttribute('aria-pressed', +b.dataset.size === si);
+    });
+    $('tiltBtn').classList.toggle('on', prefs.tilt);
+    $('tiltBtn').setAttribute('aria-pressed', prefs.tilt);
+    $('fingerBtn').setAttribute('aria-pressed', fingerDraw);
+    $('tiltBtn').title = prefs.tilt ? 'Tilt shading on' : 'Tilt shading off';
+    $('fingerBtn').classList.toggle('on', fingerDraw);
+    $('fingerBtn').title = fingerDraw ? 'Finger drawing on' : 'Finger drawing off (Pencil only)';
+  }
+
+  // The pen case: every pen with a live sample of how it draws, plus eraser and tilt options.
+  function sampleStroke(id, color, size, tilt) {
+    const pts = [], tl = tilt ? [] : null;
+    for (let i = 0; i <= 90; i++) {
+      const t = i / 90;
+      const x = 60 + t * 880, y = 150 + Math.sin(t * Math.PI * 2.2) * 70 * (0.6 + t * 0.4);
+      const pr = Math.min(1, 0.15 + Math.sin(t * Math.PI) * 0.95);
+      pts.push(x, y, pr);
+      if (tl) tl.push(t < 0.5 ? 0.85 : 0.3, -0.9);
+    }
+    const s = { tool: id, color, size: Ink.PENS[id].sizes[size] * 2.2, pts, seed: 7 };
+    if (tl) s.tl = tl;
+    return s;
+  }
+  function openPenCase(anchor) {
+    const back = document.createElement('div');
+    back.className = 'menu-backdrop';
+    const tiles = Ink.ORDER.map((id) => `<button class="pen-tile${tool.kind === id ? ' on' : ''}" data-pen="${id}"><canvas></canvas><span>${icon(id)}${Ink.PENS[id].label}</span></button>`).join('');
+    back.innerHTML = `<div class="pen-case">
+      <div class="pen-grid">${tiles}</div>
+      <div class="pen-opts">
+        <div><span>Eraser</span><div class="chips"><button class="chip${prefs.eraser === 'stroke' ? ' on' : ''}" data-er="stroke">Whole strokes</button><button class="chip${prefs.eraser === 'partial' ? ' on' : ''}" data-er="partial">Partial</button></div></div>
+        <label class="switch-row"><span><b>Tilt shading</b><em>Lean the Apple Pencil to shade with the pencil, broaden brush, marker and watercolour, and turn the fountain / calligraphy nib. The samples show the tilted half on the right.</em></span><input type="checkbox"${prefs.tilt ? ' checked' : ''}></label>
+      </div></div>`;
+    UI.present(back, { label: 'Pens', focus: '.pen-tile.on, .pen-tile' });
+    const box = back.firstElementChild;
+    const r = anchor.getBoundingClientRect();
+    const w = Math.min(560, innerWidth - 24);
+    box.style.width = w + 'px';
+    box.style.left = clamp(r.left + r.width / 2 - w / 2, 12, innerWidth - w - 12) + 'px';
+    box.style.top = r.bottom + 10 + 'px';
+    const k = Math.min(2, window.devicePixelRatio || 1);
+    const draw = () => box.querySelectorAll('.pen-tile').forEach((t) => {
+      const id = t.dataset.pen, c = t.querySelector('canvas');
+      const cw = c.clientWidth || 160, ch = c.clientHeight || 54;
+      c.width = cw * k; c.height = ch * k;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = Ink.DEFAULT_PAGE; ctx.fillRect(0, 0, c.width, c.height);
+      ctx.scale(c.width / 1000, c.height / 300);
+      const s = sampleStroke(id, penColor(id), penSize(id), prefs.tilt);
+      Ink.drawStroke(ctx, s);
+    });
+    draw();
+    const close = () => UI.closeBackdrop(back);
+    back.addEventListener('pointerdown', (e) => { if (e.target === back) close(); });
+    box.addEventListener('click', (e) => {
+      const t = e.target.closest('[data-pen]');
+      if (t) { selectTool(t.dataset.pen); close(); return; }
+      const er = e.target.closest('[data-er]');
+      if (er) {
+        prefs.eraser = er.dataset.er; tool.kind = 'eraser'; savePrefs(); updateTools();
+        box.querySelectorAll('[data-er]').forEach((b) => b.classList.toggle('on', b === er));
+      }
+    });
+    box.querySelector('input[type=checkbox]').addEventListener('change', (e) => { setTilt(e.target.checked); draw(); });
+  }
+
+  // ------------------------------------------------------------------ open / close
+  async function load(b) {
+    book = b;
+    index = 0;
+    history.clear();
+    clearCache();
+    const loaded = await Promise.all(b.pages.map((id) => DB.get('pages', id)));
+    pages = loaded.map((p, i) => p || { id: b.pages[i], bookId: b.id, strokes: [] });
+    if (!pages.length) addPage();
+    paperSpec = { paper: b.paper, color: b.pageColor, fade: b.pageFade, img: await Covers.loadImage(b.pageImage) };
+    for (const w of [leftWrap, rightWrap]) w.style.background = b.pageColor || '';
+    titleEl.textContent = b.title;
+    boardL.style.cssText = Covers.boardStyle(b);
+    boardR.style.cssText = Covers.boardStyle(b);
+    zoom.s = 1; zoom.tx = 0; zoom.ty = 0;
+    applyZoom();
+    mode = null; flip = null; touches.clear();
+    overviewEl.classList.add('hidden');
+    el.style.transition = 'none';
+    el.style.opacity = '0';
+    el.classList.remove('hidden');
+    el.classList.add('opening');
+    updateTools();
+    layout();
+  }
+
+  function fadeIn() {
+    el.offsetWidth;
+    el.style.transition = 'opacity .42s ease-out';
+    el.style.opacity = '1';
+  }
+  function fadeOut() {
+    el.style.transition = 'opacity .45s ease-in';
+    el.style.opacity = '0';
+  }
+  function reveal() { el.classList.remove('opening'); }
+
+  function prepareClose() {
+    flushSaves();
+    if (mode === 'draw') endDraw();
+    flipCanvas.style.display = 'none';
+    mode = null; flip = null;
+    overviewEl.classList.add('hidden');
+    resetZoom();
+    el.classList.add('opening');
+    return { img: frontImg(index), end: endImg, R: pageRect() };
+  }
+  function hide() {
+    el.classList.add('hidden');
+    el.style.opacity = '';
+    book = null;
+    pages = [];
+    clearCache();
+  }
+
+  function pageRect() { return { x: L.sx + L.ox, y: L.sy + L.oy, W: L.W, H: L.H, M }; }
+
+  // ------------------------------------------------------------------ layout & rendering
+  function place(node, x, y, w, h) {
+    node.style.left = x + 'px'; node.style.top = y + 'px';
+    node.style.width = w + 'px'; node.style.height = h + 'px';
+  }
+
+  function layout() {
+    if (!book) return;
+    const r = stage.getBoundingClientRect();
+    L.sw = r.width; L.sh = r.height; L.sx = r.left; L.sy = r.top;
+    const padX = 24, padT = 22, padB = 66;
+    const aw = L.sw - padX * 2, ah = L.sh - padT - padB;
+    let H = ah, W = H * ASPECT;
+    L.spread = 2 * (W + M) <= aw;           // landscape: a two-page spread, portrait: one page
+    if (!L.spread && W + 2 * M > aw) { W = aw - 2 * M; H = W / ASPECT; }
+    L.W = Math.floor(W); L.H = Math.floor(H);
+    L.ox = Math.round(L.spread ? L.sw / 2 : (L.sw - L.W) / 2);
+    L.oy = Math.round(padT + (ah - L.H) / 2);
+    place(rightWrap, L.ox, L.oy, L.W, L.H);
+    place(leftWrap, L.ox - L.W, L.oy, L.W, L.H);
+    place(boardR, L.ox, L.oy - M, L.W + M, L.H + 2 * M);
+    place(boardL, L.ox - L.W - M, L.oy - M, L.W + M, L.H + 2 * M);
+    flipCanvas.width = Math.round(L.sw * dpr);
+    flipCanvas.height = Math.round(L.sh * dpr);
+
+    clearCache();
+    const pw = Math.round(L.W * tdpr), ph = Math.round(L.H * tdpr);
+    paperImg = mk(pw, ph);
+    const pc = paperImg.getContext('2d');
+    pc.scale(pw / PW, ph / PH);
+    Ink.drawPaper(pc, paperSpec);
+    endImg = Covers.endpaper(book, pw, ph);
+    leftCanvas.width = pw; leftCanvas.height = ph;
+    renderStatic();
+  }
+
+  function clearCache() {
+    for (const c of cache.values()) { c.width = 0; c.height = 0; } // lets iOS Safari reclaim canvas memory
+    cache.clear();
+  }
+  function remember(key, c) {
+    cache.set(key, c);
+    if (cache.size > 10) {
+      const k = cache.keys().next().value;
+      const old = cache.get(k);
+      cache.delete(k);
+      old.width = 0; old.height = 0;
+    }
+    return c;
+  }
+  // Front of page i as an image (blank paper for a not-yet-created page).
+  function frontImg(i) {
+    if (i < 0 || i >= pages.length) return paperImg;
+    const p = pages[i];
+    const hit = cache.get(p.id);
+    if (hit) { cache.delete(p.id); cache.set(p.id, hit); return hit; }
+    const c = mk(paperImg.width, paperImg.height);
+    const ctx = c.getContext('2d');
+    ctx.scale(c.width / PW, c.height / PH);
+    Ink.renderPage(ctx, p.strokes, paperSpec);
+    return remember(p.id, c);
+  }
+  // Back of page i (what it looks like lying on the left): mirrored paper with faint show-through.
+  function backImg(i) {
+    if (i < 0) return endImg;
+    if (i >= pages.length) return paperImg;
+    const key = 'b' + pages[i].id;
+    const hit = cache.get(key);
+    if (hit) return hit;
+    const front = frontImg(i);
+    const c = mk(paperImg.width, paperImg.height);
+    const ctx = c.getContext('2d');
+    ctx.translate(c.width, 0);
+    ctx.scale(-1, 1);
+    ctx.drawImage(paperImg, 0, 0);
+    ctx.globalAlpha = 0.12;
+    ctx.drawImage(front, 0, 0);
+    return remember(key, c);
+  }
+  function invalidate(p) {
+    for (const k of [p.id, 'b' + p.id]) {
+      const c = cache.get(k);
+      if (c) { c.width = 0; c.height = 0; cache.delete(k); }
+    }
+  }
+
+  function stack(n, dir) {
+    const layers = Math.min(9, Math.ceil(n / 2));
+    const out = [];
+    const pc = book && book.pageColor;
+    const a = pc ? Covers.mix(pc, '#000000', 0.07) : '#e9e2d2', b = pc ? Covers.mix(pc, '#000000', 0.2) : '#cfc6b2';
+    for (let k = 1; k <= layers; k++) out.push(`${dir * k * 1.3}px ${k * 0.45}px 0 ${k % 2 ? a : b}`);
+    out.push(`${dir * layers * 1.3}px ${layers * 0.45 + 2}px 6px rgba(0,0,0,.28)`);
+    return out.join(',');
+  }
+
+  function renderStatic() {
+    renderPage();
+    const lc = leftCanvas.getContext('2d');
+    lc.setTransform(1, 0, 0, 1, 0, 0);
+    lc.drawImage(backImg(index - 1), 0, 0, leftCanvas.width, leftCanvas.height);
+    rightWrap.style.boxShadow = stack(pages.length - 1 - index, 1);
+    leftWrap.style.boxShadow = stack(index, -1);
+    indicator.textContent = `${index + 1} / ${pages.length}`;
+    updateUndo();
+  }
+
+  function resolution() {
+    let f = dpr * Math.max(1, zoom.s);
+    const maxArea = 12e6;
+    if (L.W * L.H * f * f > maxArea) f = Math.sqrt(maxArea / (L.W * L.H));
+    return f;
+  }
+  function renderPage() {
+    const f = resolution();
+    const w = Math.round(L.W * f), h = Math.round(L.H * f);
+    if (pageCanvas.width !== w || pageCanvas.height !== h) {
+      pageCanvas.width = w; pageCanvas.height = h;
+      liveCanvas.width = w; liveCanvas.height = h;
+    }
+    const ctx = pageCanvas.getContext('2d');
+    ctx.setTransform(w / PW, 0, 0, h / PH, 0, 0);
+    Ink.renderPage(ctx, pages[index].strokes, paperSpec);
+  }
+
+  // ------------------------------------------------------------------ pointer routing
+  function capture(id) { try { stage.setPointerCapture(id); } catch (_) {} }
+  function sp(e) { return { x: e.clientX - L.sx, y: e.clientY - L.sy }; }
+
+  function onDown(e) {
+    if (!book || App.busy) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    const pt = sp(e);
+
+    if (e.pointerType === 'pen') {
+      if (mode === 'flip' || mode === 'flipAnim' || mode === 'pinch') return;
+      if (mode === 'draw') { if (drawIsPen) return; discardStroke(); }
+      mode = null;
+      capture(e.pointerId);
+      startDraw(e);
+      return;
+    }
+
+    if (e.pointerType === 'touch') touches.set(e.pointerId, pt);
+    if (mode === 'draw' && drawIsPen) return;          // palm rejection while the Pencil is down
+    if (mode === 'flipAnim') return;
+    if (e.pointerType === 'touch' && touches.size >= 2) {
+      if (mode === 'flip') return;
+      if (mode === 'draw') discardStroke();
+      if (touches.size === 2) {
+        for (const id of touches.keys()) { try { stage.setPointerCapture(id); } catch (_) {} }
+        startPinch();
+      }
+      return;
+    }
+    if (mode) return;
+    capture(e.pointerId);
+
+    const lx = pt.x - L.ox, ly = pt.y - L.oy;
+    if (zoom.s <= 1.01) {
+      const inY = ly > -24 && ly < L.H + 24;
+      if (inY && lx > L.W * (1 - EDGE) && lx < L.W + 48) return startPending('fwd', e, pt);
+      const back = L.spread ? lx < -L.W * (1 - EDGE) && lx > -L.W - 48 : lx > -48 && lx < L.W * EDGE;
+      if (inY && back && index > 0) return startPending('back', e, pt);
+    }
+    if (e.pointerType === 'mouse' || fingerDraw) return startDraw(e);
+    if (zoom.s > 1.01) { mode = 'pan'; pan = { id: e.pointerId, x: pt.x, y: pt.y }; }
+  }
+
+  function onMove(e) {
+    if (!book) return;
+    const pt = sp(e);
+    if (e.pointerType === 'touch' && touches.has(e.pointerId)) touches.set(e.pointerId, pt);
+    switch (mode) {
+      case 'draw': if (e.pointerId === drawPtr) moveDraw(e); break;
+      case 'flipPending':
+        if (e.pointerId === flip.id && Math.hypot(pt.x - flip.start.x, pt.y - flip.start.y) > 6) { beginFlip(); moveFlip(pt); }
+        break;
+      case 'flip': if (e.pointerId === flip.id) moveFlip(pt); break;
+      case 'pinch': movePinch(); break;
+      case 'pan':
+        if (e.pointerId === pan.id) {
+          zoom.tx += pt.x - pan.x; zoom.ty += pt.y - pan.y; pan.x = pt.x; pan.y = pt.y;
+          clampZoom(zoom); applyZoom();
+        }
+        break;
+    }
+  }
+
+  function onUp(e) {
+    const cancelled = e.type === 'pointercancel';
+    touches.delete(e.pointerId);
+    switch (mode) {
+      case 'draw':
+        if (e.pointerId === drawPtr) { if (cancelled && !drawIsPen) discardStroke(); else endDraw(); }
+        break;
+      case 'flipPending':
+        if (e.pointerId === flip.id) {
+          const quick = !cancelled && performance.now() - flip.t0 < 350;
+          const dir = flip.dir;
+          mode = null; flip = null;
+          if (quick) autoFlip(dir);     // a tap on the edge turns the page too
+        }
+        break;
+      case 'flip': if (e.pointerId === flip.id) releaseFlip(cancelled); break;
+      case 'pinch': if (touches.size < 2) endPinch(); break;
+      case 'pan': if (e.pointerId === pan.id) { mode = null; pan = null; } break;
+      case 'ignore': if (touches.size === 0) mode = null; break;
+    }
+  }
+
+  function onWheel(e) {
+    if (!book || mode) return;
+    e.preventDefault();
+    if (e.ctrlKey) {                       // trackpad pinch / ctrl+wheel
+      const pt = sp(e);
+      const s = clamp(zoom.s * Math.exp(-e.deltaY * 0.01), 1, 5);
+      const px = (pt.x - zoom.tx) / zoom.s, py = (pt.y - zoom.ty) / zoom.s;
+      zoom.s = s; zoom.tx = pt.x - px * s; zoom.ty = pt.y - py * s;
+    } else if (zoom.s > 1.01) {
+      zoom.tx -= e.deltaX; zoom.ty -= e.deltaY;
+    } else return;
+    clampZoom(zoom);
+    applyZoom();
+    clearTimeout(onWheel.t);
+    onWheel.t = setTimeout(renderPage, 200);
+  }
+
+  // ------------------------------------------------------------------ drawing
+  function lp(ev) {
+    const r = drawRect;
+    return [
+      ((ev.clientX - r.left) / r.width) * PW,
+      ((ev.clientY - r.top) / r.height) * PH,
+      ev.pointerType === 'pen' ? (ev.pressure > 0 ? ev.pressure : 0.5) : 0.5,
+    ];
+  }
+  // Apple Pencil angle -> [altitude 0..1 (1 = upright), azimuth radians]. Uses altitudeAngle /
+  // azimuthAngle where the browser has them, otherwise derives them from tiltX / tiltY.
+  function tiltOf(ev) {
+    let alt = ev.altitudeAngle, az = ev.azimuthAngle;
+    if (alt == null || az == null || (alt === Math.PI / 2 && (ev.tiltX || ev.tiltY))) {
+      const X = Math.tan(((ev.tiltX || 0) * Math.PI) / 180), Y = Math.tan(((ev.tiltY || 0) * Math.PI) / 180);
+      if (!X && !Y) { alt = Math.PI / 2; az = 0; }
+      else { az = Math.atan2(Y, X); alt = Math.atan(1 / Math.hypot(X, Y)); }
+    }
+    return [Math.round((alt / (Math.PI / 2)) * 100) / 100, Math.round(az * 100) / 100];
+  }
+
+  function startDraw(e) {
+    mode = 'draw';
+    drawPtr = e.pointerId;
+    drawIsPen = e.pointerType === 'pen';
+    drawRect = pageCanvas.getBoundingClientRect();
+    clearLive();
+    if (tool.kind === 'eraser') {
+      const page = pages[index];
+      stroke = prefs.eraser === 'partial' ? { erase: true, partial: true, before: page.strokes.slice() } : { erase: true, removed: [] };
+      eraseAt(lp(e));
+      return;
+    }
+    const id = tool.kind;
+    stroke = { tool: id, color: penColor(id), size: Ink.PENS[id].sizes[penSize(id)], pts: [] };
+    if (Ink.PENS[id].kind === 'stamp') stroke.seed = 1 + Math.floor(Math.random() * 9999);
+    if (prefs.tilt && drawIsPen) stroke.tl = [];
+    liveState = { i: 0, carry: 0, k: 0 };
+    liveCanvas.style.mixBlendMode = Ink.PENS[id].multiply ? 'multiply' : 'normal';
+    pushPts(e);
+    scheduleLive();
+  }
+  function events(e) {
+    const list = e.getCoalescedEvents ? e.getCoalescedEvents() : null;
+    return list && list.length ? list : [e];
+  }
+  function pushPts(e) {
+    const p = stroke.pts;
+    for (const ev of events(e)) {
+      const [x, y, pr] = lp(ev);
+      const n = p.length;
+      if (n && Math.hypot(x - p[n - 3], y - p[n - 2]) < 0.8) continue;
+      p.push(Math.round(x * 10) / 10, Math.round(y * 10) / 10, Math.round(pr * 100) / 100);
+      if (stroke.tl) stroke.tl.push(...tiltOf(ev));
+    }
+  }
+  function moveDraw(e) {
+    if (stroke.erase) { for (const ev of events(e)) eraseAt(lp(ev)); return; }
+    pushPts(e);
+    scheduleLive();
+  }
+  function scheduleLive() {
+    if (liveRAF) return;
+    liveRAF = requestAnimationFrame(() => {
+      liveRAF = 0;
+      const ctx = liveCanvas.getContext('2d');
+      if (stroke && stroke.erase && eraseDirty) { eraseDirty = false; renderPage(); }
+      const stamp = stroke && !stroke.erase && Ink.PENS[stroke.tool].kind === 'stamp';
+      if (!stamp) {                       // stamp pens add only their new dabs; others redraw the stroke
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, liveCanvas.width, liveCanvas.height);
+      }
+      if (!stroke) return;
+      ctx.setTransform(liveCanvas.width / PW, 0, 0, liveCanvas.height / PH, 0, 0);
+      if (stroke.erase) {                 // show the eraser's reach
+        if (!eraserAt) return;
+        ctx.beginPath();
+        ctx.arc(eraserAt[0], eraserAt[1], ERASER_SIZES[prefs.eraserSize], 0, Math.PI * 2);
+        ctx.lineWidth = 2; ctx.strokeStyle = 'rgba(120,120,120,.8)'; ctx.stroke();
+        ctx.fillStyle = 'rgba(255,255,255,.25)'; ctx.fill();
+        return;
+      }
+      Ink.drawStroke(ctx, stroke, stamp ? liveState : undefined);
+    });
+  }
+  function clearLive() {
+    cancelAnimationFrame(liveRAF); liveRAF = 0;
+    const ctx = liveCanvas.getContext('2d');
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, liveCanvas.width, liveCanvas.height);
+  }
+  function eraseAt([x, y]) {
+    const page = pages[index];
+    const r = ERASER_SIZES[prefs.eraserSize];
+    eraserAt = [x, y];
+    if (stroke.partial) {
+      let changed = false;
+      const out = [];
+      for (const s of page.strokes) {
+        const pieces = Ink.cut(s, x, y, r);
+        if (pieces) { changed = true; out.push(...pieces); } else out.push(s);
+      }
+      if (changed) { page.strokes = out; eraseDirty = true; }
+    } else {
+      const strokes = page.strokes;
+      for (let i = strokes.length - 1; i >= 0; i--) {
+        if (Ink.hit(strokes[i], x, y, r)) {
+          stroke.removed.push([i, strokes[i]]);
+          strokes.splice(i, 1);
+          eraseDirty = true;
+        }
+      }
+    }
+    scheduleLive();
+  }
+  function endDraw() {
+    const page = pages[index];
+    if (stroke && stroke.erase) {
+      if (eraseDirty) { eraseDirty = false; renderPage(); }
+      const changed = stroke.partial ? page.strokes.length !== stroke.before.length || page.strokes.some((s, i) => s !== stroke.before[i]) : stroke.removed.length;
+      if (changed) {
+        pushHistory(page, stroke.partial ? { type: 'snap', before: stroke.before, after: page.strokes.slice() } : { type: 'erase', items: stroke.removed });
+        invalidate(page); save(page);
+      }
+      eraserAt = null;
+    } else if (stroke && stroke.pts.length) {
+      page.strokes.push(stroke);
+      const ctx = pageCanvas.getContext('2d');
+      ctx.setTransform(pageCanvas.width / PW, 0, 0, pageCanvas.height / PH, 0, 0);
+      Ink.drawStroke(ctx, stroke);
+      pushHistory(page, { type: 'add', stroke });
+      invalidate(page);
+      save(page);
+    }
+    clearLive();
+    stroke = null; mode = null; drawPtr = null;
+  }
+  function discardStroke() {
+    eraserAt = null; eraseDirty = false;
+    if (stroke && stroke.partial) {
+      pages[index].strokes = stroke.before;
+      renderPage();
+    } else if (stroke && stroke.erase && stroke.removed.length) {
+      const strokes = pages[index].strokes;
+      for (let k = stroke.removed.length - 1; k >= 0; k--) strokes.splice(stroke.removed[k][0], 0, stroke.removed[k][1]);
+      renderPage();
+    }
+    clearLive();
+    stroke = null; mode = null; drawPtr = null;
+  }
+
+  // ------------------------------------------------------------------ undo / redo / saving
+  function hist(page) {
+    let h = history.get(page.id);
+    if (!h) { h = { u: [], r: [] }; history.set(page.id, h); }
+    return h;
+  }
+  function pushHistory(page, op) {
+    const h = hist(page);
+    h.u.push(op);
+    if (h.u.length > 200) h.u.shift();
+    h.r.length = 0;
+    updateUndo();
+  }
+  function updateUndo() {
+    if (!pages[index]) return;
+    const h = hist(pages[index]);
+    $('undoBtn').disabled = !h.u.length;
+    $('redoBtn').disabled = !h.r.length;
+  }
+  function revert(page, op) {
+    if (op.type === 'snap') page.strokes = op.before.slice();
+    else if (op.type === 'add') {
+      const i = page.strokes.lastIndexOf(op.stroke);
+      if (i >= 0) page.strokes.splice(i, 1);
+    } else {
+      for (let k = op.items.length - 1; k >= 0; k--) page.strokes.splice(op.items[k][0], 0, op.items[k][1]);
+    }
+  }
+  function reapply(page, op) {
+    if (op.type === 'snap') page.strokes = op.after.slice();
+    else if (op.type === 'add') page.strokes.push(op.stroke);
+    else for (const [i] of op.items) page.strokes.splice(i, 1);
+  }
+  function undo() {
+    if (!book || mode) return;
+    const page = pages[index], h = hist(page), op = h.u.pop();
+    if (!op) return;
+    revert(page, op); h.r.push(op);
+    invalidate(page); save(page); renderPage(); updateUndo();
+  }
+  function redo() {
+    if (!book || mode) return;
+    const page = pages[index], h = hist(page), op = h.r.pop();
+    if (!op) return;
+    reapply(page, op); h.u.push(op);
+    invalidate(page); save(page); renderPage(); updateUndo();
+  }
+  function serial(page) {
+    return { id: page.id, bookId: page.bookId, strokes: page.strokes.map((s) => ({ ...s })) };
+  }
+  function save(page) {
+    clearTimeout(saveTimers.get(page.id));
+    saveTimers.set(page.id, setTimeout(() => { saveTimers.delete(page.id); DB.put('pages', serial(page)); }, 300));
+  }
+  function flushSaves() {
+    for (const [id, t] of saveTimers) {
+      clearTimeout(t);
+      const p = pages.find((x) => x.id === id);
+      if (p) DB.put('pages', serial(p));
+    }
+    saveTimers.clear();
+  }
+  function addPage() {
+    const p = { id: App.uid(), bookId: book.id, strokes: [] };
+    pages.push(p);
+    book.pages.push(p.id);
+    DB.put('pages', p);
+    App.saveBook(book);
+    return p;
+  }
+
+  // ------------------------------------------------------------------ page turning
+  function startPending(dir, e, pt) {
+    mode = 'flipPending';
+    flip = { dir, id: e.pointerId, start: pt, t0: performance.now() };
+  }
+
+  function beginFlip() {
+    const f = flip;
+    const ly = f.start.y - L.oy;
+    const cy = ly > L.H / 2 ? L.H : 0;           // grab the nearer corner
+    f.C = { x: L.W, y: cy };
+    f.kx = L.spread ? 1 : 2;                      // single page: crossing the page middle = halfway
+    if (f.dir === 'fwd') {
+      f.turn = frontImg(index); f.under = frontImg(index + 1); f.left = backImg(index - 1);
+      f.F = { x: L.W, y: cy };
+    } else {
+      f.turn = frontImg(index - 1); f.under = frontImg(index); f.left = backImg(index - 2);
+      f.F = { x: -L.W, y: cy };
+    }
+    f.hist = [];
+    mode = 'flip';
+    drawFlip();
+    flipCanvas.style.display = 'block';
+  }
+
+  function moveFlip(pt) {
+    const f = flip;
+    const dx = pt.x - f.start.x, dy = pt.y - f.start.y;
+    const bx = f.dir === 'fwd' ? L.W : -L.W;
+    f.F = { x: clamp(bx + dx * f.kx, -L.W, L.W), y: f.C.y + dy };
+    f.hist.push({ x: pt.x, t: performance.now() });
+    if (f.hist.length > 6) f.hist.shift();
+    if (!flipRAF) flipRAF = requestAnimationFrame(() => { flipRAF = 0; drawFlip(); });
+  }
+
+  // The corner can't leave the spine: keep F within reach of both spine corners.
+  function clampF(F, C) {
+    const W = L.W, H = L.H;
+    let x = F.x, y = F.y;
+    let dy = y - C.y, d = Math.hypot(x, dy);
+    if (d > W) { x = (x / d) * W; y = C.y + (dy / d) * W; }
+    const s2 = H - C.y, D = Math.hypot(W, H);
+    dy = y - s2; d = Math.hypot(x, dy);
+    if (d > D) { x = (x / d) * D; y = s2 + (dy / d) * D; }
+    return { x, y };
+  }
+
+  function drawFlip() {
+    const f = flip;
+    if (!f || !f.C) return;
+    const t = clamp((f.C.x - f.F.x) / (2 * L.W), 0, 1);
+    const lift = (f.C.y === 0 ? 1 : -1) * Math.sin(Math.PI * t) * L.H * 0.07;
+    const F = clampF({ x: f.F.x, y: f.F.y + lift }, f.C);
+    Flip.render(flipCanvas.getContext('2d'), {
+      W: L.W, H: L.H, ox: L.ox, oy: L.oy, dpr, F, C: f.C,
+      turn: f.turn, under: f.under, left: f.left, paper: paperImg,
+    });
+  }
+
+  function releaseFlip(cancelled) {
+    const f = flip;
+    let v = 0;
+    const h = f.hist;
+    if (h.length > 1) {
+      const a = h[0], b = h[h.length - 1];
+      if (performance.now() - b.t < 100 && b.t > a.t) v = (b.x - a.x) / (b.t - a.t);
+    }
+    let complete;
+    if (cancelled) complete = false;
+    else if (f.dir === 'fwd') complete = v < -0.45 ? true : v > 0.45 ? false : f.F.x < 0;
+    else complete = v > 0.45 ? true : v < -0.45 ? false : f.F.x > 0;
+    const flat = { x: L.W, y: f.C.y }, over = { x: -L.W, y: f.C.y };
+    const target = f.dir === 'fwd' ? (complete ? over : flat) : (complete ? flat : over);
+    const dist = Math.abs(target.x - f.F.x) / (2 * L.W);
+    animateFlipTo(target, 170 + 330 * dist, easeOut, () => finishFlip(complete));
+  }
+
+  function animateFlipTo(target, dur, ease, done) {
+    mode = 'flipAnim';
+    const f = flip, from = { ...f.F }, t0 = performance.now();
+    const step = (now) => {
+      const k = Math.min(1, (now - t0) / dur), e = ease(k);
+      f.F = { x: from.x + (target.x - from.x) * e, y: from.y + (target.y - from.y) * e };
+      drawFlip();
+      if (k < 1) requestAnimationFrame(step);
+      else done();
+    };
+    requestAnimationFrame(step);
+  }
+
+  function finishFlip(complete) {
+    const dir = flip.dir;
+    cancelAnimationFrame(flipRAF); flipRAF = 0;
+    if (complete) {
+      if (dir === 'fwd') {
+        if (index + 1 >= pages.length) addPage();   // turning past the last page adds a fresh one
+        index++;
+      } else index--;
+    }
+    renderStatic();
+    flipCanvas.style.display = 'none';
+    flip = null;
+    mode = touches.size ? 'ignore' : null;
+  }
+
+  function autoFlip(dir) {
+    if (!book || mode || zoom.s > 1.01) return;
+    if (dir === 'back' && index === 0) return;
+    flip = { dir, id: -1, start: { x: 0, y: L.oy + L.H * 0.85 }, t0: 0 };
+    beginFlip();
+    const target = dir === 'fwd' ? { x: -L.W, y: flip.C.y } : { x: L.W, y: flip.C.y };
+    animateFlipTo(target, 720, easeInOut, () => finishFlip(true));
+  }
+
+  function goTo(i) {
+    index = clamp(i, 0, pages.length - 1);
+    resetZoom();
+    renderStatic();
+  }
+
+  // ------------------------------------------------------------------ zoom
+  function applyZoom() {
+    spread.style.transform = `translate3d(${zoom.tx}px,${zoom.ty}px,0) scale(${zoom.s})`;
+    el.classList.toggle('zoomed', zoom.s > 1.02);
+  }
+  function clampZoom(z) {
+    if (z.s <= 1.001) { z.s = Math.max(z.s, 1); z.tx = 0; z.ty = 0; return; }
+    const s = z.s;
+    const fit = (lo, size, view, t) => {
+      const a = lo * s + t, w = size * s;
+      if (w <= view) return t + (view - w) / 2 - a;
+      if (a > 0) return t - a;
+      if (a + w < view) return t + (view - (a + w));
+      return t;
+    };
+    const lo = L.spread ? L.ox - L.W - M : L.ox - M;
+    const width = L.spread ? 2 * (L.W + M) : L.W + 2 * M;
+    z.tx = fit(lo, width, L.sw, z.tx);
+    z.ty = fit(L.oy - M, L.H + 2 * M, L.sh, z.ty);
+  }
+  function animateZoom(to, done) {
+    cancelAnimationFrame(zoomRAF);
+    const from = { ...zoom }, t0 = performance.now();
+    const step = (now) => {
+      const k = Math.min(1, (now - t0) / 240), e = easeOut(k);
+      zoom.s = from.s + (to.s - from.s) * e;
+      zoom.tx = from.tx + (to.tx - from.tx) * e;
+      zoom.ty = from.ty + (to.ty - from.ty) * e;
+      applyZoom();
+      if (k < 1) zoomRAF = requestAnimationFrame(step);
+      else done && done();
+    };
+    zoomRAF = requestAnimationFrame(step);
+  }
+  function resetZoom() {
+    cancelAnimationFrame(zoomRAF);
+    const was = zoom.s;
+    zoom.s = 1; zoom.tx = 0; zoom.ty = 0;
+    applyZoom();
+    if (was > 1.01 && book) renderPage();
+  }
+  function two() { const v = [...touches.values()]; return [v[0], v[1]]; }
+  function startPinch() {
+    const [a, b] = two();
+    mode = 'pinch';
+    pinch = { d0: Math.hypot(a.x - b.x, a.y - b.y) || 1, mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2, s0: zoom.s, tx0: zoom.tx, ty0: zoom.ty };
+  }
+  function movePinch() {
+    if (touches.size < 2) return;
+    const [a, b] = two();
+    const d = Math.hypot(a.x - b.x, a.y - b.y);
+    const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+    const s = clamp((pinch.s0 * d) / pinch.d0, 0.45, 5);
+    const px = (pinch.mx - pinch.tx0) / pinch.s0, py = (pinch.my - pinch.ty0) / pinch.s0;
+    zoom.s = s; zoom.tx = mx - px * s; zoom.ty = my - py * s;
+    applyZoom();
+  }
+  function endPinch() {
+    mode = touches.size ? 'ignore' : null;
+    const p = pinch;
+    pinch = null;
+    if (zoom.s < 0.85 && p.s0 <= 1.01) {
+      animateZoom({ s: 1, tx: 0, ty: 0 });
+      openOverview();
+    } else if (zoom.s <= 1.02) {
+      animateZoom({ s: 1, tx: 0, ty: 0 }, () => { if (p.s0 > 1.01) renderPage(); });
+    } else {
+      const z = { ...zoom };
+      clampZoom(z);
+      animateZoom(z, renderPage);
+    }
+  }
+
+  // ------------------------------------------------------------------ overview
+  function openOverview() {
+    if (!book || mode === 'flip' || mode === 'flipAnim') return;
+    ovGrid.innerHTML = '';
+    const tw = Math.round(150 * dpr), th = Math.round(tw / ASPECT);
+    pages.forEach((p, i) => {
+      const tile = document.createElement('button');
+      tile.className = 'ov-tile' + (i === index ? ' current' : '');
+      const c = mk(tw, th);
+      const ctx = c.getContext('2d');
+      ctx.scale(tw / PW, th / PH);
+      Ink.renderPage(ctx, p.strokes, paperSpec);
+      const label = document.createElement('span');
+      label.textContent = i + 1;
+      tile.append(c, label);
+      tile.addEventListener('click', () => { if (ovBlockClick) return; goTo(i); closeOverview(); });
+      ovGrid.appendChild(tile);
+    });
+    const add = document.createElement('button');
+    add.className = 'ov-tile';
+    add.innerHTML = '<div class="ov-add">+</div><span>New page</span>';
+    add.addEventListener('click', () => { if (ovBlockClick) return; addPage(); goTo(pages.length - 1); closeOverview(); });
+    ovGrid.appendChild(add);
+    overviewEl.classList.remove('hidden');
+    const cur = ovGrid.children[index];
+    if (cur) cur.scrollIntoView({ block: 'center' });
+  }
+  function closeOverview() { overviewEl.classList.add('hidden'); ovGrid.style.transform = ''; }
+
+  let ovBlockClick = false;
+  function initOverviewPinch() {
+    const pts = new Map();
+    let d0 = 0, scale = 1;
+    const dist = () => { const [a, b] = [...pts.values()]; return Math.hypot(a.x - b.x, a.y - b.y); };
+    overviewEl.addEventListener('pointerdown', (e) => {
+      if (e.pointerType !== 'touch') return;
+      pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pts.size === 2) { d0 = dist() || 1; scale = 1; ovGrid.classList.add('pinching'); ovBlockClick = true; }
+    });
+    overviewEl.addEventListener('pointermove', (e) => {
+      if (!pts.has(e.pointerId)) return;
+      pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pts.size === 2) {
+        scale = clamp(dist() / d0, 0.4, 1.15);
+        ovGrid.style.transform = `scale(${scale})`;
+      }
+    });
+    const up = (e) => {
+      if (!pts.has(e.pointerId)) return;
+      const wasPinch = pts.size === 2;
+      pts.delete(e.pointerId);
+      if (!wasPinch) return;
+      ovGrid.classList.remove('pinching');
+      if (scale < 0.72) App.closeBook();
+      else ovGrid.style.transform = '';
+      setTimeout(() => { ovBlockClick = false; }, 350);
+    };
+    overviewEl.addEventListener('pointerup', up);
+    overviewEl.addEventListener('pointercancel', up);
+  }
+
+  return {
+    init, load, reveal, fadeIn, fadeOut, prepareClose, hide, pageRect,
+    frontImg: (i) => frontImg(i),
+    endpaper: () => endImg,
+    get book() { return book; },
+  };
+})();

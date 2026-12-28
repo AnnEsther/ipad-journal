@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="description" content="Hand-written journals that look and feel like real books.">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="color-scheme" content="dark">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Shelf">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#241a14">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="icon" href="icons/favicon-32.png" sizes="32x32" type="image/png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<title>Shelf</title>
+<link rel="stylesheet" href="css/app.css">
+<link rel="modulepreload" href="js/reader.js">
+<link rel="modulepreload" href="js/ink.js">
+</head>
+<body>
+
+<!-- ============ SHELF ============ -->
+<main id="shelf" class="screen">
+  <header class="shelf-head">
+    <div>
+      <h1 id="shelfTitle">Journals</h1>
+      <p class="sub" id="shelfCount"></p>
+    </div>
+    <div class="head-actions">
+      <button id="themeBtn" class="pill-btn icon" title="Customise shelf" aria-label="Customise shelf">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3a9 9 0 100 18c1.2 0 1.8-.8 1.8-1.7 0-.5-.2-.9-.5-1.2-.3-.3-.5-.7-.5-1.2 0-1 .8-1.7 1.7-1.7H16a5 5 0 005-5c0-4-4-7.2-9-7.2z"/><circle cx="7.5" cy="11" r="1.2"/><circle cx="10" cy="7" r="1.2"/><circle cx="15" cy="7.5" r="1.2"/></svg>
+      </button>
+      <button id="newBookBtn" class="pill-btn">+ New journal</button>
+    </div>
+  </header>
+  <div id="carousel" class="carousel">
+    <div class="plank"><div class="plank-top"></div><div class="plank-front"></div></div>
+    <div id="track" class="track"></div>
+  </div>
+  <p class="hint">Tap to open · long-press to edit · hold and drag to reorder</p>
+</main>
+
+<!-- ============ READER ============ -->
+<section id="reader" class="screen hidden" aria-label="Journal">
+  <header class="toolbar">
+    <button id="backBtn" class="tb-btn back" aria-label="Back to shelf">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg><span>Shelf</span>
+    </button>
+    <div id="readerTitle" class="book-title"></div>
+    <div class="tools" role="toolbar" aria-label="Drawing tools">
+      <div class="seg" id="toolSeg" role="group" aria-label="Pens"></div>
+      <div class="seg" id="colorSeg" role="group" aria-label="Ink colour"></div>
+      <div class="seg" id="sizeSeg" role="group" aria-label="Size">
+        <button data-size="0" title="Fine" aria-label="Fine"><i style="width:4px;height:4px"></i></button>
+        <button data-size="1" title="Medium" aria-label="Medium"><i style="width:7px;height:7px"></i></button>
+        <button data-size="2" title="Bold" aria-label="Bold"><i style="width:11px;height:11px"></i></button>
+      </div>
+      <div class="seg">
+        <button id="undoBtn" title="Undo" aria-label="Undo"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 14L4 9l5-5 M4 9h10a6 6 0 010 12h-4"/></svg></button>
+        <button id="redoBtn" title="Redo" aria-label="Redo"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M15 14l5-5-5-5 M20 9H10a6 6 0 000 12h4"/></svg></button>
+      </div>
+      <button id="tiltBtn" class="tb-btn icon" title="Tilt shading" aria-label="Tilt shading" aria-pressed="false">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19l1-3.5L15.5 6l2.5 2.5L8.5 18z M3 21h7 M17 3.5a7 7 0 013.5 3.5"/></svg>
+      </button>
+      <button id="fingerBtn" class="tb-btn icon" title="Draw with finger" aria-label="Draw with finger" aria-pressed="false">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 13V5.5a1.5 1.5 0 013 0V11 M11 10.5V4a1.5 1.5 0 013 0v6.5 M14 10.5V5.5a1.5 1.5 0 013 0V13c0 4.5-3 8-7 8-3 0-4.6-1.6-6-4l-2-3.4a1.5 1.5 0 012.6-1.5L8 14"/></svg>
+      </button>
+      <button id="pagesBtn" class="tb-btn icon" title="All pages" aria-label="All pages">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h6v6H4z M14 4h6v6h-6z M4 14h6v6H4z M14 14h6v6h-6z"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div id="stage">
+    <div id="spread">
+      <div id="boardL" class="board left"></div>
+      <div id="boardR" class="board right"></div>
+      <div id="leftPage" class="page left"><canvas id="leftCanvas"></canvas></div>
+      <div id="rightPage" class="page right">
+        <canvas id="pageCanvas"></canvas>
+        <canvas id="liveCanvas"></canvas>
+      </div>
+    </div>
+    <canvas id="flipCanvas"></canvas>
+  </div>
+  <button id="pageIndicator" class="page-indicator" aria-label="Page overview"></button>
+
+  <div id="overview" class="overview hidden">
+    <header class="ov-head">
+      <button id="ovCloseBook" class="tb-btn back"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg><span>Close book</span></button>
+      <h2>Pages</h2>
+      <button id="ovDone" class="pill-btn">Done</button>
+    </header>
+    <div id="ovScroll" class="ov-scroll"><div id="ovGrid" class="ov-grid"></div></div>
+    <p class="hint ov-hint">Tap a page to jump · pinch in to close the book</p>
+  </div>
+</section>
+
+<script type="module" src="js/app.js"></script>
+<noscript><p style="padding:2em">Shelf needs JavaScript turned on.</p></noscript>
+</body>
+</html>

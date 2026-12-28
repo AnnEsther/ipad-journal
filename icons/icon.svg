@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <radialGradient id="wall" cx="50%" cy="38%" r="75%">
+      <stop offset="0" stop-color="#5b4333"/><stop offset=".55" stop-color="#3b2b20"/><stop offset="1" stop-color="#1f160f"/>
+    </radialGradient>
+    <linearGradient id="plank" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#a77a55"/><stop offset="1" stop-color="#6a4a31"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#wall)"/>
+  <g>
+    <rect x="128" y="150" width="58" height="202" rx="6" fill="#7a2e2e"/>
+    <rect x="128" y="186" width="58" height="10" fill="#e2b866" opacity=".85"/>
+    <rect x="128" y="306" width="58" height="10" fill="#e2b866" opacity=".85"/>
+    <rect x="194" y="120" width="66" height="232" rx="6" fill="#1f3a5f"/>
+    <rect x="194" y="160" width="66" height="10" fill="#e2b866" opacity=".85"/>
+    <rect x="194" y="300" width="66" height="10" fill="#e2b866" opacity=".85"/>
+    <rect x="268" y="166" width="52" height="186" rx="6" fill="#2f4a3a"/>
+    <rect x="268" y="196" width="52" height="8" fill="#e2b866" opacity=".85"/>
+    <g transform="rotate(14 330 352)">
+      <rect x="330" y="150" width="56" height="202" rx="6" fill="#c9a227"/>
+      <rect x="330" y="186" width="56" height="10" fill="#5b3d16" opacity=".6"/>
+    </g>
+  </g>
+  <rect x="88" y="352" width="336" height="16" fill="url(#plank)"/>
+  <rect x="88" y="368" width="336" height="22" fill="#5a3d27"/>
+</svg>
