@@ -181,12 +181,47 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 .switch-row input:disabled { opacity: .35; }
 .switch-row input:checked { background: var(--accent); }
 .switch-row input:checked::after { transform: translateX(18px); }
+#layersBtn { position: relative; }
+#layerCount { position: absolute; right: 2px; top: 2px; min-width: 15px; padding: 0 3px; border-radius: 8px; font-size: 10px; line-height: 15px; text-align: center; background: var(--accent); color: #2b2118; }
+#layerCount:empty { display: none; }
+.layers-panel { position: absolute; padding: 14px; border-radius: 18px; background: rgba(46,36,29,.96); -webkit-backdrop-filter: blur(20px); backdrop-filter: blur(20px);
+  box-shadow: 0 18px 50px rgba(0,0,0,.55), inset 0 0 0 1px rgba(255,255,255,.08); animation: pop .18s cubic-bezier(.2,.9,.3,1.2); max-height: calc(100vh - 90px); max-height: calc(100dvh - 90px); display: flex; flex-direction: column; gap: 10px; }
+.layers-panel header { display: flex; align-items: center; justify-content: space-between; }
+.layers-panel h3 { margin: 0; font-family: var(--serif); font-size: 19px; }
+.layer-list { flex: 1 1 auto; min-height: 72px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+.layer-row { flex: none; display: flex; align-items: center; border-radius: 12px; background: rgba(255,255,255,.05); }
+.layer-row.on { background: rgba(226,184,102,.2); box-shadow: inset 0 0 0 2px var(--accent); }
+.layer-row.drag { opacity: .7; }
+.layer-row.off canvas, .layer-row.off b { opacity: .4; }
+.layer-eye, .layer-grip { flex: none; width: 44px; height: 60px; display: flex; align-items: center; justify-content: center; opacity: .75; }
+.layer-grip { cursor: grab; touch-action: none; opacity: .45; }
+.layer-pick { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; padding: 6px 0; text-align: left; }
+.layer-pick canvas { flex: none; width: 34px; height: 48px; border-radius: 3px; }
+.layer-pick span { flex: 1; min-width: 0; }
+.layer-pick b, .layer-pick em { display: block; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.layer-pick em { font-style: normal; font-size: 12px; opacity: .6; }
+.layer-pick svg { flex: none; width: 16px; height: 16px; opacity: .7; }
+.layer-opts { flex: none; display: flex; flex-direction: column; gap: 10px; }
+.layer-opts > input { width: 100%; padding: 9px 12px; border-radius: 10px; border: 1px solid rgba(255,255,255,.16); background: rgba(0,0,0,.25); color: inherit; font-size: 16px; }
+.layer-range { display: flex; align-items: center; gap: 10px; font-size: 14px; }
+.layer-range input { flex: 1; min-width: 0; accent-color: var(--accent); }
+.layer-range output { width: 42px; text-align: right; font-variant-numeric: tabular-nums; }
+.layer-opts .chip:disabled { opacity: .35; }
 @media (max-width: 620px) {
   .pen-case { flex-direction: column; }
   .pen-sets { width: auto; flex-direction: row; }
   .pen-grid { grid-template-columns: repeat(2, 1fr); }
 }
 @media (max-height: 560px) { .pen-opts em { display: none; } }
+/* Portrait: make room for every tool. The page number at the bottom opens the page overview too. */
+@media (max-width: 900px) {
+  .toolbar { padding-left: 8px; padding-right: 8px; gap: 6px; justify-content: space-between; }
+  .toolbar .back span, #reader .toolbar .book-title, #pagesBtn { display: none; }
+  .toolbar .tools { gap: 5px; }
+  .toolbar .seg button { width: 34px; }
+  .toolbar .seg button.mode { width: auto; }
+  .toolbar .swatch { margin: 0 2px; }
+}
 .seg { display: flex; align-items: center; gap: 2px; padding: 3px; border-radius: 12px; background: rgba(255,255,255,.08); }
 .seg button { width: 36px; height: 34px; border-radius: 9px; display: flex; align-items: center; justify-content: center; }
 .seg button.on { background: rgba(255,255,255,.2); }
@@ -308,6 +343,7 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 .swatches button.on { box-shadow: 0 0 0 2px #2e241d, 0 0 0 4px #fff; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip { padding: 7px 12px; border-radius: 999px; font-size: 14px; background: rgba(255,255,255,.08); }
+.chip.danger { color: #ff8a7a; }
 .chip.on { background: var(--accent); color: #2b1d10; font-weight: 600; }
 .sheet-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 6px; }
 .btn { padding: 10px 18px; border-radius: 10px; font-weight: 600; font-size: 15px; }

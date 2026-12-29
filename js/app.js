@@ -3,6 +3,7 @@ import { Covers } from './covers.js';
 import { DB } from './db.js';
 import { Reader } from './reader.js';
 import { Shelf } from './shelf.js';
+import { Layers } from './layers.js';
 import { Sound } from './sound.js';
 import { UI } from './ui.js';
 // With "Reduce motion" on, the book doesn't fly or swing: it just cross-fades into place.
@@ -60,7 +61,7 @@ export const App = {
 
   async createBook(opts) {
     const id = this.uid();
-    const page = { id: this.uid(), bookId: id, strokes: [] };
+    const page = Layers.blank(this.uid(), id);
     const book = {
       id, title: 'Untitled', color: '#7a2e2e', texture: 'linen', paper: 'lined', coverImage: null,
       order: this.books.length, created: Date.now(), ...opts, pages: [page.id],
@@ -107,7 +108,7 @@ export const App = {
     try {
       const books = [...this.books];
       const pages = (await DB.getAll('pages')).filter((p) => books.some((b) => b.id === p.bookId));
-      const data = { app: 'shelf-journal', version: 1, exported: new Date().toISOString(), settings: this.settings, books, pages };
+      const data = { app: 'shelf-journal', version: 2, exported: new Date().toISOString(), settings: this.settings, books, pages };
       const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
       const name = `journals-backup-${new Date().toISOString().slice(0, 10)}.json`;
       const file = new File([blob], name, { type: 'application/json' });
@@ -146,12 +147,12 @@ export const App = {
       const book = { ...src, id: fresh ? this.uid() : src.id, order: this.books.length, pages: [] };
       for (const pid of src.pages || []) {
         const p = byId.get(pid);
-        const page = { id: fresh ? this.uid() : pid, bookId: book.id, strokes: (p && p.strokes) || [] };
+        const page = Layers.copyPage(p, fresh ? this.uid() : pid, book.id);
         book.pages.push(page.id);
         await DB.put('pages', page);
       }
       if (!book.pages.length) {
-        const page = { id: this.uid(), bookId: book.id, strokes: [] };
+        const page = Layers.blank(this.uid(), book.id);
         book.pages.push(page.id);
         await DB.put('pages', page);
       }
@@ -191,12 +192,12 @@ export const App = {
     const nb = { ...b, id: this.uid(), title: `${b.title} (copy)`, pages: [], created: Date.now() };
     for (const p of src) {
       if (!p) continue;
-      const np = { id: this.uid(), bookId: nb.id, strokes: p.strokes.map((s) => ({ ...s, pts: s.pts.slice() })) };
+      const np = Layers.copyPage(p, this.uid(), nb.id);
       nb.pages.push(np.id);
       await DB.put('pages', np);
     }
     if (!nb.pages.length) {
-      const np = { id: this.uid(), bookId: nb.id, strokes: [] };
+      const np = Layers.blank(this.uid(), nb.id);
       nb.pages.push(np.id);
       await DB.put('pages', np);
     }

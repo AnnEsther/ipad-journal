@@ -319,13 +319,48 @@ export const Ink = (() => {
   const liveStyle = (id) => ({ blend: PENS[id].multiply ? 'multiply' : 'normal', opacity: PENS[id].kind === 'flat' ? PENS[id].alpha : 1 });
 
   // box = [x0, y0, x1, y1] draws only the strokes that reach into it (the caller clips).
-  function renderPage(ctx, strokes, paper, box) {
+  function renderPage(ctx, layers, paper, box) {
     drawPaper(ctx, paper);
-    for (const s of strokes) {
-      if (box) { const b = bounds(s); if (b[0] > box[2] || b[2] < box[0] || b[1] > box[3] || b[3] < box[1]) continue; }
-      drawStroke(ctx, s);
+    renderLayers(ctx, layers, box);
+  }
+  // Layers bottom to top. An ordinary layer is drawn straight onto what is below it, so highlighters
+  // tint the layers underneath. One with its own opacity or blend mode is drawn apart, then laid on as
+  // a whole. cover: only what hides ink underneath (leaves out see-through highlighters and blends).
+  let group = null;
+  function renderLayers(ctx, layers, box, cover) {
+    const draw = (to, strokes) => {
+      for (const s of strokes) {
+        if (cover && pen(s).multiply) continue;
+        if (box) { const b = bounds(s); if (b[0] > box[2] || b[2] < box[0] || b[1] > box[3] || b[3] < box[1]) continue; }
+        drawStroke(to, s);
+      }
+    };
+    for (const l of layers) {
+      if (l.hidden || !l.opacity || !l.strokes.length || (cover && l.blend !== 'normal')) continue;
+      if (l.opacity === 1 && l.blend === 'normal') { draw(ctx, l.strokes); continue; }
+      const w = ctx.canvas.width, h = ctx.canvas.height, m = ctx.getTransform();
+      if (!group) group = document.createElement('canvas');
+      if (group.width < w || group.height < h) { group.width = Math.max(w, group.width); group.height = Math.max(h, group.height); }
+      const [x, y, r, b] = box
+        ? [Math.floor(box[0] * m.a), Math.floor(box[1] * m.d), Math.ceil(box[2] * m.a), Math.ceil(box[3] * m.d)] : [0, 0, w, h];
+      if (r <= x || b <= y) continue;
+      const g = group.getContext('2d');
+      g.save();
+      g.setTransform(1, 0, 0, 1, 0, 0);
+      g.beginPath(); g.rect(x, y, r - x, b - y); g.clip();
+      g.clearRect(x, y, r - x, b - y);
+      g.setTransform(m);
+      draw(g, l.strokes);
+      g.restore();
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.globalAlpha = l.opacity;
+      if (l.blend !== 'normal') ctx.globalCompositeOperation = l.blend;
+      ctx.drawImage(group, x, y, r - x, b - y, x, y, r - x, b - y);
+      ctx.restore();
     }
   }
+  const release = () => { if (group) { group.width = group.height = 0; group = null; } };   // give the memory back
 
   // Everything a stroke can possibly touch, on the generous side. Strokes never change once made.
   const boundsCache = new WeakMap();
@@ -437,5 +472,5 @@ export const Ink = (() => {
     });
   }
 
-  return { PW, PH, DEFAULT_PAGE, PENS, GROUPS, PALETTES, lum, drawPaper, drawStroke, renderPage, bounds, warm, isIncremental, liveStyle, hit, cut, cutInside, halfWidth };
+  return { PW, PH, DEFAULT_PAGE, PENS, GROUPS, PALETTES, lum, drawPaper, drawStroke, renderPage, renderLayers, release, bounds, warm, isIncremental, liveStyle, hit, cut, cutInside, halfWidth };
 })();

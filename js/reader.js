@@ -10,6 +10,7 @@ import { Covers } from './covers.js';
 import { DB } from './db.js';
 import { Flip } from './flip.js';
 import { Ink } from './ink.js';
+import { Layers } from './layers.js';
 import { Sound } from './sound.js';
 import { UI } from './ui.js';
 export const Reader = (() => {
@@ -140,6 +141,7 @@ export const Reader = (() => {
       prefs.color[tool.kind] = e.target.value;
       savePrefs(); updateTools(true);
     });
+    $('layersBtn').addEventListener('click', openLayers);
     $('tiltBtn').addEventListener('click', () => setTilt(!prefs.tilt));
     initOverviewPinch();
 
@@ -312,7 +314,7 @@ export const Reader = (() => {
     history.clear();
     clearCache();
     const loaded = await Promise.all(b.pages.map((id) => DB.get('pages', id)));
-    pages = loaded.map((p, i) => p || { id: b.pages[i], bookId: b.id, strokes: [] });
+    pages = loaded.map((p, i) => Layers.normalize(p || { id: b.pages[i], bookId: b.id }));
     if (!pages.length) addPage();
     paperSpec = { paper: b.paper, color: b.pageColor, fade: b.pageFade, texture: b.pageTexture, grain: b.pageGrain, img: await Covers.loadImage(b.pageImage) };
     for (const w of [leftWrap, rightWrap]) w.style.background = b.pageColor || '';
@@ -357,6 +359,8 @@ export const Reader = (() => {
     el.style.opacity = '';
     book = null;
     pages = [];
+    clearTimeout(settleTimer); settleBox = null;
+    freeCover(); Ink.release();
     clearCache();
   }
 
@@ -421,7 +425,7 @@ export const Reader = (() => {
     const c = mk(paperImg.width, paperImg.height);
     const ctx = c.getContext('2d');
     ctx.scale(c.width / PW, c.height / PH);
-    Ink.renderPage(ctx, p.strokes, paperSpec);
+    Ink.renderPage(ctx, p.layers, paperSpec);
     return remember(p.id, c);
   }
   // Back of page i (what it looks like lying on the left): mirrored paper with faint show-through.
@@ -484,7 +488,67 @@ export const Reader = (() => {
     }
     const ctx = pageCanvas.getContext('2d');
     ctx.setTransform(w / PW, 0, 0, h / PH, 0, 0);
-    Ink.renderPage(ctx, pages[index].strokes, paperSpec);
+    const t0 = performance.now();
+    Ink.renderPage(ctx, pages[index].layers, paperSpec);
+    pageCost = performance.now() - t0;
+    clearTimeout(settleTimer); settleBox = null;
+    coverStale = true;
+    clearTimeout(coverTimer);
+    if (needsUnder()) coverTimer = setTimeout(() => { if (book && !mode) buildCover(); }, 80);
+    else freeCover();
+  }
+
+  // Drawing on a layer with others above it: the page canvas already shows every layer, and the wet ink
+  // is drawn on the live canvas over it with the parts that the upper layers cover cut out.
+  let cover = null, under = null, coverStale = true, coverTimer = 0, settleBox = null, settleTimer = 0;
+  let pageCost = 0;                       // ms the last full redraw took
+  function layersAbove() {
+    const p = pages[index];
+    return p.layers.slice(p.layers.indexOf(Layers.active(p)) + 1).filter((l) => !l.hidden && l.opacity && l.strokes.length);
+  }
+  // The wet stroke is kept apart if layers lie above it, or if its own layer is see-through or blended.
+  const needsUnder = () => layersAbove().length > 0 || !Layers.plain(Layers.active(pages[index]));
+  function buildCover() {
+    coverStale = false;
+    const up = layersAbove();
+    if (!needsUnder()) return freeCover();
+    const w = pageCanvas.width, h = pageCanvas.height;
+    if (!cover) { cover = mk(w, h); under = mk(w, h); }
+    for (const c of [cover, under]) if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+    const ctx = cover.getContext('2d');
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    ctx.setTransform(w / PW, 0, 0, h / PH, 0, 0);
+    Ink.renderLayers(ctx, up, null, true);
+  }
+  function freeCover() {
+    for (const c of [cover, under]) if (c) { c.width = 0; c.height = 0; }
+    cover = under = null;
+  }
+  // Put the ink from the under canvas on ctx, minus what the upper layers cover.
+  function blitUnder(ctx, box) {
+    const kx = under.width / PW, ky = under.height / PH;
+    const x = Math.max(0, Math.floor(box[0] * kx)), y = Math.max(0, Math.floor(box[1] * ky));
+    const w = Math.min(under.width, Math.ceil(box[2] * kx)) - x, h = Math.min(under.height, Math.ceil(box[3] * ky)) - y;
+    if (w <= 0 || h <= 0) return;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(x, y, w, h);
+    ctx.drawImage(under, x, y, w, h, x, y, w, h);
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.drawImage(cover, x, y, w, h, x, y, w, h);
+    ctx.globalCompositeOperation = 'source-over';
+  }
+  const join = (a, b) => (a ? [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])] : b);
+  // Redraw a part of the page exactly, once the hand has paused.
+  function settleLater(box) {
+    settleBox = join(settleBox, box);
+    clearTimeout(settleTimer);
+    const run = () => {
+      if (!book || !settleBox) return;
+      if (mode) { settleTimer = setTimeout(run, 400); return; }
+      const b = settleBox; settleBox = null; renderRegion(b);
+    };
+    settleTimer = setTimeout(run, 600);
   }
   // Redraw only the part of the page inside box (page units), so erasing stays quick on a full page.
   function renderRegion(box) {
@@ -497,7 +561,7 @@ export const Reader = (() => {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.beginPath(); ctx.rect(x0, y0, x1 - x0, y1 - y0); ctx.clip();
     ctx.setTransform(kx, 0, 0, ky, 0, 0);
-    Ink.renderPage(ctx, pages[index].strokes, paperSpec, [x0 / kx, y0 / ky, x1 / kx, y1 / ky]);
+    Ink.renderPage(ctx, pages[index].layers, paperSpec, [x0 / kx, y0 / ky, x1 / kx, y1 / ky]);
     ctx.restore();
   }
 
@@ -650,19 +714,25 @@ export const Reader = (() => {
     if (v > 0.01) Sound.move(v / 1.6, e.pointerType === 'pen' ? e.pressure : 0.5);
   }
 
+  let drawLayer = null, wetBox = null, reach = 0;   // the layer being drawn on; the area of the wet stroke
   function startDraw(e) {
+    drawLayer = Layers.active(pages[index]);
+    if (drawLayer.hidden || drawLayer.locked) {
+      UI.toast(`“${drawLayer.name}” is ${drawLayer.hidden ? 'hidden' : 'locked'}. Open Layers to change that or pick another.`);
+      return;
+    }
     mode = 'draw';
     drawPtr = e.pointerId;
     drawIsPen = e.pointerType === 'pen';
     drawRect = pageCanvas.getBoundingClientRect();
     clearLive();
     const look = tool.kind === 'eraser' ? { blend: 'normal', opacity: 1 } : Ink.liveStyle(tool.kind);
-    liveCanvas.style.mixBlendMode = look.blend;
-    liveCanvas.style.opacity = look.opacity;
-    if (tool.kind === 'eraser') {
-      const page = pages[index];
-      if (prefs.eraser === 'lasso') stroke = { erase: true, partial: true, before: page.strokes.slice(), poly: [] };
-      else if (prefs.eraser === 'partial') stroke = { erase: true, partial: true, before: page.strokes.slice() };
+    const ink = tool.kind !== 'eraser';
+    liveCanvas.style.mixBlendMode = ink && drawLayer.blend !== 'normal' ? drawLayer.blend : look.blend;
+    liveCanvas.style.opacity = ink ? look.opacity * drawLayer.opacity : 1;
+    if (!ink) {
+      if (prefs.eraser === 'lasso') stroke = { erase: true, partial: true, before: drawLayer.strokes.slice(), poly: [] };
+      else if (prefs.eraser === 'partial') stroke = { erase: true, partial: true, before: drawLayer.strokes.slice() };
       else stroke = { erase: true, removed: [] };
       startRub(e, prefs.eraser === 'lasso' ? 'ink' : 'eraser');
       eraseAt(lp(e));
@@ -673,6 +743,14 @@ export const Reader = (() => {
     if (Ink.PENS[id].kind === 'stamp') stroke.seed = 1 + Math.floor(Math.random() * 9999);
     if (prefs.tilt && drawIsPen) stroke.tl = [];
     liveState = { i: 0, carry: 0, k: 0 };
+    if (coverStale) buildCover();
+    if (under) {
+      const u = under.getContext('2d');
+      u.setTransform(1, 0, 0, 1, 0, 0);
+      u.clearRect(0, 0, under.width, under.height);
+      const b = Ink.bounds({ ...stroke, pts: [0, 0, 1] });
+      reach = b[2]; wetBox = null;
+    }
     pushPts(e);
     scheduleLive();
     startRub(e, Ink.PENS[id].group);
@@ -689,6 +767,7 @@ export const Reader = (() => {
       if (n && Math.hypot(x - p[n - 3], y - p[n - 2]) < 0.8) continue;
       p.push(Math.round(x * 10) / 10, Math.round(y * 10) / 10, Math.round(pr * 100) / 100);
       if (stroke.tl) stroke.tl.push(...tiltOf(ev));
+      if (under) wetBox = join(wetBox, [x - reach, y - reach, x + reach, y + reach]);
     }
   }
   function moveDraw(e) {
@@ -701,7 +780,9 @@ export const Reader = (() => {
     if (liveRAF) return;
     liveRAF = requestAnimationFrame(() => {
       liveRAF = 0;
-      const ctx = liveCanvas.getContext('2d');
+      const live = liveCanvas.getContext('2d');
+      const below = under && stroke && !stroke.erase;
+      const ctx = below ? under.getContext('2d') : live;
       if (eraseBox) { const b = eraseBox; eraseBox = null; renderRegion(b); }
       const inc = stroke && !stroke.erase && Ink.isIncremental(stroke.tool);
       if (!inc) {                         // most pens add only what is new; a few redraw the whole stroke
@@ -726,6 +807,7 @@ export const Reader = (() => {
         return;
       }
       Ink.drawStroke(ctx, stroke, inc ? liveState : undefined);
+      if (below && wetBox) blitUnder(live, wetBox);
     });
   }
   function clearLive() {
@@ -735,22 +817,21 @@ export const Reader = (() => {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, liveCanvas.width, liveCanvas.height);
   }
-  const markDirty = (b) => { eraseBox = eraseBox ? [Math.min(eraseBox[0], b[0]), Math.min(eraseBox[1], b[1]), Math.max(eraseBox[2], b[2]), Math.max(eraseBox[3], b[3])] : b; };
+  const markDirty = (b) => { eraseBox = join(eraseBox, b); };
   function eraseAt([x, y]) {
     if (stroke.poly) { stroke.poly.push([x, y]); scheduleLive(); return; }
-    const page = pages[index];
     const r = ERASER_SIZES[prefs.eraserSize];
     eraserAt = [x, y];
     if (stroke.partial) {
       let changed = false;
       const out = [];
-      for (const s of page.strokes) {
+      for (const s of drawLayer.strokes) {
         const pieces = Ink.cut(s, x, y, r);
         if (pieces) { changed = true; markDirty(Ink.bounds(s)); out.push(...pieces); } else out.push(s);
       }
-      if (changed) page.strokes = out;
+      if (changed) drawLayer.strokes = out;
     } else {
-      const strokes = page.strokes;
+      const strokes = drawLayer.strokes;
       for (let i = strokes.length - 1; i >= 0; i--) {
         if (Ink.hit(strokes[i], x, y, r)) {
           stroke.removed.push([i, strokes[i]]);
@@ -762,28 +843,52 @@ export const Reader = (() => {
     scheduleLive();
   }
   function endDraw() {
-    const page = pages[index];
+    const page = pages[index], layer = drawLayer;
     if (stroke && stroke.erase) {
       if (stroke.poly && stroke.poly.length > 2) {
-        page.strokes = page.strokes.flatMap((s) => {
+        layer.strokes = layer.strokes.flatMap((s) => {
           const pieces = Ink.cutInside(s, stroke.poly);
           if (pieces) markDirty(Ink.bounds(s));
           return pieces || [s];
         });
       }
       if (eraseBox) { const b = eraseBox; eraseBox = null; renderRegion(b); }
-      const changed = stroke.partial ? page.strokes.length !== stroke.before.length || page.strokes.some((s, i) => s !== stroke.before[i]) : stroke.removed.length;
+      const changed = stroke.partial ? layer.strokes.length !== stroke.before.length || layer.strokes.some((s, i) => s !== stroke.before[i]) : stroke.removed.length;
       if (changed) {
-        pushHistory(page, stroke.partial ? { type: 'snap', before: stroke.before, after: page.strokes.slice() } : { type: 'erase', items: stroke.removed });
+        pushHistory(page, stroke.partial ? { type: 'snap', layer: layer.id, before: stroke.before, after: layer.strokes.slice() } : { type: 'erase', layer: layer.id, items: stroke.removed });
         invalidate(page); save(page);
+      } else if (eraserAt) {                // nothing here to erase: is the ink on another layer?
+        const [x, y] = eraserAt, r = ERASER_SIZES[prefs.eraserSize];
+        const other = page.layers.find((l) => l !== layer && !l.hidden && l.strokes.some((s) => Ink.hit(s, x, y, r)));
+        if (other) UI.toast(`That ink is on “${other.name}”. Open Layers to switch to it.`);
       }
       eraserAt = null;
     } else if (stroke && stroke.pts.length) {
-      page.strokes.push(stroke);
-      const ctx = pageCanvas.getContext('2d');
-      ctx.setTransform(pageCanvas.width / PW, 0, 0, pageCanvas.height / PH, 0, 0);
-      Ink.drawStroke(ctx, stroke);
-      pushHistory(page, { type: 'add', stroke });
+      layer.strokes.push(stroke);
+      const ctx = pageCanvas.getContext('2d'), to = under ? under.getContext('2d') : ctx;
+      if (under && pageCost < 8) renderRegion(Ink.bounds(stroke));
+      else {
+        if (under) { to.setTransform(1, 0, 0, 1, 0, 0); to.clearRect(0, 0, under.width, under.height); }
+        to.setTransform(pageCanvas.width / PW, 0, 0, pageCanvas.height / PH, 0, 0);
+        Ink.drawStroke(to, stroke);
+        if (under) {
+          // a crowded page: lay it on as it looked while wet; the exact version follows when the hand pauses
+          const b = Ink.bounds(stroke);
+          to.setTransform(1, 0, 0, 1, 0, 0);
+          to.globalCompositeOperation = 'destination-out';
+          to.drawImage(cover, 0, 0);
+          to.globalCompositeOperation = 'source-over';
+          ctx.save();
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.globalAlpha = layer.opacity;
+          if (layer.blend !== 'normal') ctx.globalCompositeOperation = layer.blend;
+          else if (Ink.PENS[stroke.tool].multiply) ctx.globalCompositeOperation = 'multiply';
+          ctx.drawImage(under, 0, 0);
+          ctx.restore();
+          settleLater(b);
+        }
+      }
+      pushHistory(page, { type: 'add', layer: layer.id, stroke });
       invalidate(page);
       save(page);
     }
@@ -793,10 +898,10 @@ export const Reader = (() => {
   function discardStroke() {
     eraserAt = null; eraseBox = null;
     if (stroke && stroke.partial) {
-      pages[index].strokes = stroke.before;
+      drawLayer.strokes = stroke.before;
       renderPage();
     } else if (stroke && stroke.erase && stroke.removed.length) {
-      const strokes = pages[index].strokes;
+      const strokes = drawLayer.strokes;
       for (let k = stroke.removed.length - 1; k >= 0; k--) strokes.splice(stroke.removed[k][0], 0, stroke.removed[k][1]);
       renderPage();
     }
@@ -822,21 +927,56 @@ export const Reader = (() => {
     const h = hist(pages[index]);
     $('undoBtn').disabled = !h.u.length;
     $('redoBtn').disabled = !h.r.length;
+    const p = pages[index], n = p.layers.length, name = Layers.active(p).name;
+    $('layerCount').textContent = n > 1 ? n : '';
+    $('layersBtn').title = n > 1 ? `Layers: drawing on ${name}` : 'Layers';
+    $('layersBtn').setAttribute('aria-label', n > 1 ? `Layers, ${n} on this page, drawing on ${name}` : 'Layers');
   }
   function revert(page, op) {
-    if (op.type === 'snap') page.strokes = op.before.slice();
+    if (op.type === 'layers') return Layers.restore(page, op.before);
+    const layer = page.layers.find((l) => l.id === op.layer);
+    if (op.type === 'snap') layer.strokes = op.before.slice();
     else if (op.type === 'add') {
-      const i = page.strokes.lastIndexOf(op.stroke);
-      if (i >= 0) page.strokes.splice(i, 1);
+      const i = layer.strokes.lastIndexOf(op.stroke);
+      if (i >= 0) layer.strokes.splice(i, 1);
     } else {
-      for (let k = op.items.length - 1; k >= 0; k--) page.strokes.splice(op.items[k][0], 0, op.items[k][1]);
+      for (let k = op.items.length - 1; k >= 0; k--) layer.strokes.splice(op.items[k][0], 0, op.items[k][1]);
     }
   }
   function reapply(page, op) {
-    if (op.type === 'snap') page.strokes = op.after.slice();
-    else if (op.type === 'add') page.strokes.push(op.stroke);
-    else for (const [i] of op.items) page.strokes.splice(i, 1);
+    if (op.type === 'layers') return Layers.restore(page, op.after);
+    const layer = page.layers.find((l) => l.id === op.layer);
+    if (op.type === 'snap') layer.strokes = op.after.slice();
+    else if (op.type === 'add') layer.strokes.push(op.stroke);
+    else for (const [i] of op.items) layer.strokes.splice(i, 1);
   }
+
+  function openLayers() {
+    if (!book || mode) return;
+    let before = null;                    // state when the opacity slider was picked up
+    const refresh = (page) => { invalidate(page); save(page); renderPage(); updateUndo(); };
+    Layers.openPanel($('layersBtn'), {
+      page: () => pages[index],
+      paper: book.pageColor,
+      select(id) { const page = pages[index]; page.active = id; save(page); renderPage(); updateUndo(); },
+      change(fn) {
+        const page = pages[index], old = Layers.snapshot(page);
+        if (mode || fn(page) === false) return;
+        pushHistory(page, { type: 'layers', before: old, after: Layers.snapshot(page) });
+        refresh(page);
+      },
+      begin() { before = before || Layers.snapshot(pages[index]); },
+      preview() { cancelAnimationFrame(previewRAF); previewRAF = requestAnimationFrame(() => { if (book) renderPage(); }); },
+      commit() {
+        if (!before) return;
+        const page = pages[index];
+        pushHistory(page, { type: 'layers', before, after: Layers.snapshot(page) });
+        before = null;
+        refresh(page);
+      },
+    });
+  }
+  let previewRAF = 0;
   function undo() {
     if (!book || mode) return;
     const page = pages[index], h = hist(page), op = h.u.pop();
@@ -852,7 +992,7 @@ export const Reader = (() => {
     invalidate(page); save(page); renderPage(); updateUndo();
   }
   function serial(page) {
-    return { id: page.id, bookId: page.bookId, strokes: page.strokes.map((s) => ({ ...s })) };
+    return { id: page.id, bookId: page.bookId, active: page.active, layers: page.layers.map((l) => ({ ...l, strokes: l.strokes.map((s) => ({ ...s })) })) };
   }
   // Saving copies the whole page, so it waits for a pause instead of landing on the next stroke.
   function save(page) {
@@ -873,10 +1013,10 @@ export const Reader = (() => {
     saveTimers.clear();
   }
   function addPage() {
-    const p = { id: App.uid(), bookId: book.id, strokes: [] };
+    const p = Layers.blank(App.uid(), book.id);
     pages.push(p);
     book.pages.push(p.id);
-    DB.put('pages', p);
+    DB.put('pages', serial(p));
     App.saveBook(book);
     return p;
   }
@@ -1102,7 +1242,7 @@ export const Reader = (() => {
       const c = mk(tw, th);
       const ctx = c.getContext('2d');
       ctx.scale(tw / PW, th / PH);
-      Ink.renderPage(ctx, p.strokes, paperSpec);
+      Ink.renderPage(ctx, p.layers, paperSpec);
       const label = document.createElement('span');
       label.textContent = i + 1;
       tile.append(c, label);

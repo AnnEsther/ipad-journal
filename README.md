@@ -35,6 +35,14 @@ opens all of them with live samples. They are original brushes drawn in code; Pr
 
 To add a pen, add an entry to `PENS` and its id to a set in `GROUPS` in `js/pens.js`.
 
+## Layers
+
+Every page has its own layers (up to 16). The stacked-sheets button opens the panel: tap a layer to draw on it, the
+eye hides it, drag the grip to reorder, and set its name, opacity and blend mode (Normal, Multiply, Screen, Overlay).
+Layers can also be locked, duplicated, merged down, cleared or deleted, and all of it can be undone. Pens and erasers
+only touch the chosen layer. Ink drawn on a lower layer goes under the ones above as you draw.
+Pages made before layers existed open as a single layer. Backups include layers; older backups still import.
+
 ## Sound
 
 Sounds are synthesised in `js/sound.js`; there are no audio files. Pens, brushes and erasers scratch, swish or hiss
@@ -109,4 +117,5 @@ Nothing is uploaded. Notes:
 - `js/app.js`: entry point; book management, backups and the open/close book animations.
 - `sw.js`, `manifest.webmanifest`, `icons/`: offline cache and Home Screen app.
 - `js/pens.js`: the brush library. `js/textures.js`: brush shapes and paper textures, generated in code.
+- `js/layers.js`: page layers, and the Layers panel.
 - `js/ink.js`, `js/covers.js`, `js/ui.js`, `js/db.js`: strokes and paper, cover styles, sheets/menus, storage.
