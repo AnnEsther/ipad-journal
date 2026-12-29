@@ -1,6 +1,7 @@
 // The home screen: 3D books standing on a shelf in a swipeable carousel.
 import { App } from './app.js';
 import { Covers } from './covers.js';
+import { Sound } from './sound.js';
 import { UI } from './ui.js';
 export const Shelf = (() => {
   let carousel, track, countEl;
@@ -132,7 +133,10 @@ export const Shelf = (() => {
     spacing = Math.round(bw * 1.3);
   }
 
+  let passed = 0;
   function layout() {
+    const nearest = Math.round(scrollX / spacing);
+    if (nearest !== passed) { passed = nearest; if (scrollRAF || g) Sound.play('tick'); }
     const base = viewW / 2 - bw / 2;
     const list = App.books.map((b) => slots.get(b.id));
     list.push(newSlot);
@@ -269,6 +273,7 @@ export const Shelf = (() => {
     if (!g || g.mode !== 'press') return;
     g.mode = 'lifted';
     g.slot.classList.add('lifted');
+    Sound.play('slide');
     if (navigator.vibrate) navigator.vibrate(8);
   }
 
@@ -319,6 +324,7 @@ export const Shelf = (() => {
     const el = slots.get(dragId);
     dragId = null;
     if (el) el.classList.remove('lifted', 'dragging');
+    Sound.play('place', App.settings.plankTexture);
     layout();
     App.saveOrder();
   }

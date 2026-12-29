@@ -3,6 +3,7 @@ import { Covers } from './covers.js';
 import { DB } from './db.js';
 import { Reader } from './reader.js';
 import { Shelf } from './shelf.js';
+import { Sound } from './sound.js';
 import { UI } from './ui.js';
 // With "Reduce motion" on, the book doesn't fly or swing: it just cross-fades into place.
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)');
@@ -209,6 +210,7 @@ export const App = {
   async deleteBook(b) {
     const ok = await UI.confirm(`Delete “${b.title}”?`, `This removes the journal and all ${b.pages.length} of its pages. It can’t be undone.`, 'Delete');
     if (!ok) return;
+    Sound.play('crumple');
     for (const id of b.pages) await DB.del('pages', id).catch(() => {});
     await DB.del('books', b.id).catch(() => {});
     this.books.splice(this.books.indexOf(b), 1);
@@ -275,6 +277,7 @@ export const App = {
       slot.style.visibility = 'hidden';
       Reader.fadeIn();
 
+      Sound.play('slide');
       // 1. lift the book off the shelf and bring it toward the viewer
       await anim.book.animate(
         [{ transform: this.rectT(from, G.bw, G.bh) }, { transform: G.openT }],
@@ -282,11 +285,13 @@ export const App = {
       ).finished;
 
       // 2. swing the cover open on its spine
+      Sound.play('open');
       const opts = { duration: motion(820), easing: 'cubic-bezier(.5,.05,.25,1)', fill: 'forwards' };
       anim.front.animate([{ filter: 'brightness(1)' }, { filter: 'brightness(.62)' }], opts);
       anim.inside.animate([{ filter: 'brightness(.5)' }, { filter: 'brightness(.6)', offset: 0.5 }, { filter: 'brightness(1)' }], opts);
       await anim.cover.animate([{ transform: 'rotateY(0deg)' }, { transform: 'rotateY(-180deg)' }], opts).finished;
 
+      Sound.play('rest');
       Reader.reveal();
       this.reading = true;
     } catch (err) {
@@ -316,12 +321,14 @@ export const App = {
       anim.cover.style.transform = 'rotateY(-180deg)';
       anim.front.style.filter = 'brightness(.62)';
 
+      Sound.play('slide');
       // 1. close the cover
       const opts = { duration: motion(700), easing: 'cubic-bezier(.5,.05,.3,1)', fill: 'forwards' };
       anim.front.animate([{ filter: 'brightness(.62)' }, { filter: 'brightness(1)' }], opts);
       anim.inside.animate([{ filter: 'brightness(1)' }, { filter: 'brightness(.5)' }], opts);
       await anim.cover.animate([{ transform: 'rotateY(-180deg)' }, { transform: 'rotateY(0deg)' }], opts).finished;
 
+      Sound.play('shut');
       // 2. put it back in its place on the shelf
       Shelf.centerOn(book.id);
       slot = Shelf.slotEl(book.id);
@@ -332,6 +339,7 @@ export const App = {
         [{ transform: G.openT }, { transform: this.rectT(to, G.bw, G.bh) }],
         { duration: motion(520), easing: 'cubic-bezier(.35,.6,.2,1)', fill: 'forwards' }
       ).finished;
+      Sound.play('place', this.settings.plankTexture);
     } catch (err) {
       console.error(err);
     } finally {

@@ -35,6 +35,13 @@ opens all of them with live samples. They are original brushes drawn in code; Pr
 
 To add a pen, add an entry to `PENS` and its id to a set in `GROUPS` in `js/pens.js`.
 
+## Sound
+
+Sounds are synthesised in `js/sound.js`; there are no audio files. Pens, brushes and erasers scratch, swish or hiss
+as you draw, following speed, pressure and paper texture. Pages rustle, covers creak and shut, and books knock on
+the shelf (wood and stone sound different). Palette button → *Sound* turns them off, turns off just the pen
+sounds, or sets the volume. The iPad's silent mode mutes them, and they mix with music that is playing.
+
 ## Customising
 
 - **A book** (long-press → Change cover…): *Cover* tab sets any colour (swatches or the rainbow swatch for

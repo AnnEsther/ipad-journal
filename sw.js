@@ -4,13 +4,13 @@
 // Strategy: serve from the cache straight away, refresh the cache from the network in the
 // background. A new version therefore shows up on the next launch. Bump VERSION when files are
 // added or removed so the old cache is cleared.
-const VERSION = 'shelf-v2';
+const VERSION = 'shelf-v3';
 const SHELL = [
   './',
   'index.html',
   'manifest.webmanifest',
   'css/app.css',
-  'js/app.js', 'js/db.js', 'js/ink.js', 'js/pens.js', 'js/textures.js', 'js/covers.js', 'js/flip.js', 'js/ui.js', 'js/shelf.js', 'js/reader.js',
+  'js/app.js', 'js/db.js', 'js/ink.js', 'js/pens.js', 'js/textures.js', 'js/sound.js', 'js/covers.js', 'js/flip.js', 'js/ui.js', 'js/shelf.js', 'js/reader.js',
   'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/maskable-512.png',
   'icons/apple-touch-icon.png', 'icons/favicon-32.png',
 ];

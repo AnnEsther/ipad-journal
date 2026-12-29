@@ -10,6 +10,7 @@ import { Covers } from './covers.js';
 import { DB } from './db.js';
 import { Flip } from './flip.js';
 import { Ink } from './ink.js';
+import { Sound } from './sound.js';
 import { UI } from './ui.js';
 export const Reader = (() => {
   const PW = Ink.PW, PH = Ink.PH, ASPECT = PW / PH, M = 10; // M = cover board margin around the pages
@@ -633,6 +634,22 @@ export const Reader = (() => {
     return [Math.round((alt / (Math.PI / 2)) * 100) / 100, Math.round(az * 100) / 100];
   }
 
+  // Scratch of the tool on the page: louder and brighter the faster it moves.
+  let rubAt = null;
+  const roughness = () => (paperSpec.texture && paperSpec.texture !== 'smooth' ? (paperSpec.grain == null ? 0.45 : paperSpec.grain) : 0);
+  function startRub(e, name) {
+    rubAt = { x: e.clientX, y: e.clientY, t: e.timeStamp };
+    Sound.rub(name, roughness());
+  }
+  function moveRub(e) {
+    if (!rubAt) return;
+    const dt = e.timeStamp - rubAt.t;
+    if (dt < 6) return;
+    const v = Math.hypot(e.clientX - rubAt.x, e.clientY - rubAt.y) / dt;      // CSS px per ms
+    rubAt = { x: e.clientX, y: e.clientY, t: e.timeStamp };
+    if (v > 0.01) Sound.move(v / 1.6, e.pointerType === 'pen' ? e.pressure : 0.5);
+  }
+
   function startDraw(e) {
     mode = 'draw';
     drawPtr = e.pointerId;
@@ -647,6 +664,7 @@ export const Reader = (() => {
       if (prefs.eraser === 'lasso') stroke = { erase: true, partial: true, before: page.strokes.slice(), poly: [] };
       else if (prefs.eraser === 'partial') stroke = { erase: true, partial: true, before: page.strokes.slice() };
       else stroke = { erase: true, removed: [] };
+      startRub(e, prefs.eraser === 'lasso' ? 'ink' : 'eraser');
       eraseAt(lp(e));
       return;
     }
@@ -657,6 +675,7 @@ export const Reader = (() => {
     liveState = { i: 0, carry: 0, k: 0 };
     pushPts(e);
     scheduleLive();
+    startRub(e, Ink.PENS[id].group);
   }
   function events(e) {
     const list = e.getCoalescedEvents ? e.getCoalescedEvents() : null;
@@ -673,6 +692,7 @@ export const Reader = (() => {
     }
   }
   function moveDraw(e) {
+    moveRub(e);
     if (stroke.erase) { for (const ev of events(e)) eraseAt(lp(ev)); return; }
     pushPts(e);
     scheduleLive();
@@ -709,6 +729,7 @@ export const Reader = (() => {
     });
   }
   function clearLive() {
+    rubAt = null; Sound.stop();
     cancelAnimationFrame(liveRAF); liveRAF = 0;
     const ctx = liveCanvas.getContext('2d');
     ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -881,6 +902,7 @@ export const Reader = (() => {
     }
     f.hist = [];
     mode = 'flip';
+    Sound.rub('page');
     drawFlip();
     flipCanvas.style.display = 'block';
   }
@@ -892,6 +914,8 @@ export const Reader = (() => {
     f.F = { x: clamp(bx + dx * f.kx, -L.W, L.W), y: f.C.y + dy };
     f.hist.push({ x: pt.x, t: performance.now() });
     if (f.hist.length > 6) f.hist.shift();
+    const a = f.hist[f.hist.length - 2], z = f.hist[f.hist.length - 1];
+    if (a && z.t > a.t) Sound.move(Math.abs(z.x - a.x) / (z.t - a.t) / 1.8, 0.6);
     if (!flipRAF) flipRAF = requestAnimationFrame(() => { flipRAF = 0; drawFlip(); });
   }
 
@@ -931,6 +955,8 @@ export const Reader = (() => {
     if (cancelled) complete = false;
     else if (f.dir === 'fwd') complete = v < -0.45 ? true : v > 0.45 ? false : f.F.x < 0;
     else complete = v > 0.45 ? true : v < -0.45 ? false : f.F.x > 0;
+    Sound.stop();
+    if (Math.abs((complete ? -1 : 1) * (f.dir === 'fwd' ? 1 : -1) * L.W - f.F.x) > L.W * 0.5) Sound.play('turn');
     const flat = { x: L.W, y: f.C.y }, over = { x: -L.W, y: f.C.y };
     const target = f.dir === 'fwd' ? (complete ? over : flat) : (complete ? flat : over);
     const dist = Math.abs(target.x - f.F.x) / (2 * L.W);
@@ -954,6 +980,7 @@ export const Reader = (() => {
 
   function finishFlip(complete) {
     const dir = flip.dir;
+    Sound.stop(); Sound.play('settle');
     cancelAnimationFrame(flipRAF); flipRAF = 0;
     if (complete) {
       if (dir === 'fwd') {
@@ -972,6 +999,7 @@ export const Reader = (() => {
     if (dir === 'back' && index === 0) return;
     flip = { dir, id: -1, start: { x: 0, y: L.oy + L.H * 0.85 }, t0: 0 };
     beginFlip();
+    Sound.stop(); Sound.play('turn');
     const target = dir === 'fwd' ? { x: -L.W, y: flip.C.y } : { x: L.W, y: flip.C.y };
     animateFlipTo(target, 720, easeInOut, () => finishFlip(true));
   }

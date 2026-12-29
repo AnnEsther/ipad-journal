@@ -3,6 +3,7 @@ import { App } from './app.js';
 import { Covers } from './covers.js';
 import { Ink } from './ink.js';
 import { Shelf } from './shelf.js';
+import { Sound } from './sound.js';
 import { PAPER_TEXTURES } from './textures.js';
 export const UI = (() => {
   const esc = Covers.esc;
@@ -111,6 +112,12 @@ export const UI = (() => {
     m.style.left = x + 'px';
     m.style.top = y + 'px';
   }
+
+  // Every button clicks; picking up a pen has its own sound.
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest('button, .switch-row, .custom-swatch, .custom-ink');
+    if (b && e.target.tagName !== 'INPUT') Sound.play(b.matches('[data-pen], [data-tool]') ? 'pick' : 'tap');
+  }, true);
 
   function confirm(title, body, okLabel, kind = 'danger') {
     return new Promise((resolve) => {
@@ -309,9 +316,14 @@ export const UI = (() => {
     const back = el(`<div class="sheet-backdrop clear"><div class="sheet column">
       <h3>Customise shelf</h3>
       <label class="field"><span>Shelf name</span><input type="text" maxlength="40" enterkeyhint="done"></label>
-      <div class="tabs"><button type="button" data-tab="wall" class="on">Wall</button><button type="button" data-tab="plank">Shelf</button><button type="button" data-tab="data">Storage</button></div>
+      <div class="tabs"><button type="button" data-tab="wall" class="on">Wall</button><button type="button" data-tab="plank">Shelf</button><button type="button" data-tab="sound">Sound</button><button type="button" data-tab="data">Storage</button></div>
       <div class="tab-body" data-body="wall"></div>
       <div class="tab-body hidden" data-body="plank"></div>
+      <div class="tab-body hidden" data-body="sound">
+        <label class="switch-row"><span><b>Sound effects</b><em>Pages, books, shelf and buttons. The iPad’s silent mode still mutes them.</em></span><input type="checkbox" data-s="on"></label>
+        <label class="switch-row"><span><b>Pen on paper</b><em>Each kind of pen, brush and eraser sounds different as you draw.</em></span><input type="checkbox" data-s="writing"></label>
+        <label class="field"><span>Volume</span><input type="range" min="0.05" max="1" step="0.05" data-s="volume"></label>
+      </div>
       <div class="tab-body hidden" data-body="data">
         <p class="store-info">Checking storage…</p>
         <div class="chips"><button type="button" class="chip" data-act="export">Export backup…</button><button type="button" class="chip" data-act="import">Import backup…</button></div>
@@ -322,6 +334,19 @@ export const UI = (() => {
     const name = back.querySelector('input[type=text]');
     const wb = back.querySelector('[data-body=wall]');
     const pb = back.querySelector('[data-body=plank]');
+    // sound settings belong to the device and apply at once
+    const syncSound = () => back.querySelectorAll('[data-s]').forEach((i) => {
+      const p = Sound.prefs;
+      if (i.type === 'checkbox') i.checked = p[i.dataset.s]; else i.value = p[i.dataset.s];
+      if (i.dataset.s !== 'on') i.disabled = !p.on;
+    });
+    syncSound();
+    back.querySelector('[data-body=sound]').addEventListener('change', (e) => {
+      const i = e.target;
+      Sound.set({ [i.dataset.s]: i.type === 'checkbox' ? i.checked : +i.value });
+      syncSound();
+      Sound.play(i.type === 'range' ? 'turn' : 'tap');
+    });
     const importInput = back.querySelector('[data-body=data] input[type=file]');
     name.value = d.name;
 
